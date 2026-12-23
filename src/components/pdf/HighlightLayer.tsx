@@ -9,7 +9,7 @@ interface HighlightLayerProps {
   onAnnotationDelete: (annotationId: string) => void;
 }
 
-interface Rect {
+export interface Rect {
   x: number;
   y: number;
   w: number;
@@ -24,6 +24,42 @@ function parseRects(json: string): Rect[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * Annotation under a point of a page (page-local CSS px). Memos win over
+ * markup (they carry content to show); among the rest the smallest rect wins,
+ * so a short highlight inside a longer one stays reachable.
+ */
+export function hitTestAnnotations(
+  annotations: Annotation[],
+  pageNum: number,
+  scale: number,
+  x: number,
+  y: number,
+  only?: Annotation["type"]
+): { annotation: Annotation; rects: Rect[] } | null {
+  let best: { annotation: Annotation; rects: Rect[]; area: number; memo: boolean } | null = null;
+  for (const a of annotations) {
+    if (only && a.type !== only) continue;
+    const all = parseRects(a.rects_json);
+    if (a.page !== pageNum && !all.some((r) => r.pageIndex === pageNum)) continue;
+    const rects = all.filter((r) => !r.pageIndex || r.pageIndex === pageNum);
+    for (const r of rects) {
+      if (x < r.x * scale || x > (r.x + r.w) * scale || y < r.y * scale || y > (r.y + r.h) * scale) continue;
+      const memo = a.type === "memo";
+      const area = r.w * r.h;
+      if (!best || (memo && !best.memo) || (memo === best.memo && area < best.area)) {
+        best = { annotation: a, rects, area, memo };
+      }
+    }
+  }
+  return best ? { annotation: best.annotation, rects: best.rects } : null;
+}
+
+export function annotationMenuLabel(a: Annotation): string {
+  if (a.type === "memo") return "Delete memo";
+  return a.style === "underline" ? "Delete underline" : a.style === "strikeout" ? "Delete strikeout" : "Delete highlight";
 }
 
 function hexToRgb(hex: string): { r: number; g: number; b: number } {
@@ -73,7 +109,6 @@ export function HighlightLayer({ annotations, scale, pageNum, onMemoOpen, onAnno
             scale={scale}
             pageNum={pageNum}
             isFlashing={isFlashing}
-            onDelete={() => onAnnotationDelete(ann.id)}
           />
         );
       })}
@@ -86,31 +121,20 @@ function HighlightAnnotation({
   scale,
   pageNum,
   isFlashing,
-  onDelete,
 }: {
   annotation: Annotation;
   scale: number;
   pageNum: number;
   isFlashing: boolean;
-  onDelete: () => void;
 }) {
-  const [ctxPos, setCtxPos] = useState<{ x: number; y: number } | null>(null);
   const rects = parseRects(annotation.rects_json)
     .filter((r) => !r.pageIndex || r.pageIndex === pageNum);
   const { r, g, b } = hexToRgb(annotation.color);
-
-  const handleContextMenu = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setCtxPos({ x: e.clientX, y: e.clientY });
-  };
 
   const style = annotation.style === "underline" || annotation.style === "strikeout"
     ? annotation.style
     : "fill";
 
-  // For line styles the visible mark is a thin bar; keep a transparent
-  // full-height rect underneath as the hover/right-click hit area.
   const lineFor = (rect: Rect) => {
     const h = rect.h * scale;
     const thickness = Math.max(1.5, h * 0.07);
@@ -120,69 +144,47 @@ function HighlightAnnotation({
     return { y, thickness };
   };
 
+  // Purely visual (3.5): the overlay never takes pointer events, so links,
+  // citation previews and text selection underneath keep working. Right-click
+  // and memo hover are hit-tested at the page level (hitTestAnnotations).
   return (
-    <>
-      {/* SVG group: opacity applied to the whole group so overlapping rects don't stack */}
-      <svg
-        className="absolute inset-0 pointer-events-none"
-        style={{ width: "100%", height: "100%", overflow: "visible" }}
-      >
-        <g
-          opacity={style === "fill" ? 0.38 : 0.9}
-          className="pointer-events-auto cursor-context-menu"
-          onContextMenu={handleContextMenu}
-        >
-          {rects.map((rect, i) => {
-            if (style === "fill") {
-              return (
-                <rect
-                  key={i}
-                  x={rect.x * scale}
-                  y={rect.y * scale}
-                  width={rect.w * scale}
-                  height={rect.h * scale}
-                  fill={`rgb(${r}, ${g}, ${b})`}
-                  rx="1"
-                  style={isFlashing ? { animation: "hyji-flash 0.9s ease-out" } : undefined}
-                />
-              );
-            }
-            const { y, thickness } = lineFor(rect);
+    <svg
+      className="absolute inset-0 pointer-events-none"
+      style={{ width: "100%", height: "100%", overflow: "visible" }}
+    >
+      {/* opacity on the group so overlapping rects don't stack */}
+      <g opacity={style === "fill" ? 0.38 : 0.9}>
+        {rects.map((rect, i) => {
+          if (style === "fill") {
             return (
-              <g key={i}>
-                {/* invisible hit area over the full text line */}
-                <rect
-                  x={rect.x * scale}
-                  y={rect.y * scale}
-                  width={rect.w * scale}
-                  height={rect.h * scale}
-                  fill="transparent"
-                />
-                <rect
-                  x={rect.x * scale}
-                  y={y}
-                  width={rect.w * scale}
-                  height={thickness}
-                  fill={`rgb(${r}, ${g}, ${b})`}
-                  rx="0.5"
-                  style={isFlashing ? { animation: "hyji-flash 0.9s ease-out" } : undefined}
-                />
-              </g>
+              <rect
+                key={i}
+                x={rect.x * scale}
+                y={rect.y * scale}
+                width={rect.w * scale}
+                height={rect.h * scale}
+                fill={`rgb(${r}, ${g}, ${b})`}
+                rx="1"
+                style={isFlashing ? { animation: "hyji-flash 0.9s ease-out" } : undefined}
+              />
             );
-          })}
-        </g>
-      </svg>
-
-      {ctxPos && (
-        <DeleteContextMenu
-          x={ctxPos.x}
-          y={ctxPos.y}
-          label={style === "fill" ? "Delete highlight" : style === "underline" ? "Delete underline" : "Delete strikeout"}
-          onDelete={() => { setCtxPos(null); onDelete(); }}
-          onClose={() => setCtxPos(null)}
-        />
-      )}
-    </>
+          }
+          const { y, thickness } = lineFor(rect);
+          return (
+            <rect
+              key={i}
+              x={rect.x * scale}
+              y={y}
+              width={rect.w * scale}
+              height={thickness}
+              fill={`rgb(${r}, ${g}, ${b})`}
+              rx="0.5"
+              style={isFlashing ? { animation: "hyji-flash 0.9s ease-out" } : undefined}
+            />
+          );
+        })}
+      </g>
+    </svg>
   );
 }
 
@@ -243,18 +245,21 @@ function MemoAnnotation({
   );
 }
 
-function DeleteContextMenu({
+export function AnnotationMenu({
   x,
   y,
   label,
   onDelete,
   onClose,
+  onEdit,
 }: {
   x: number;
   y: number;
   label: string;
   onDelete: () => void;
   onClose: () => void;
+  /** Memos: "Edit memo" row above the delete row. */
+  onEdit?: () => void;
 }) {
   return (
     <>
@@ -269,6 +274,14 @@ function DeleteContextMenu({
         className="fixed bg-bg-secondary border border-border rounded-[6px] shadow-xl py-1"
         style={{ left: x, top: y, zIndex: 300, minWidth: 130, pointerEvents: "auto" }}
       >
+        {onEdit && (
+          <button
+            className="w-full text-left px-3 py-1.5 text-small text-text-primary hover:bg-bg-tertiary transition-colors"
+            onClick={(e) => { e.stopPropagation(); onEdit(); }}
+          >
+            Edit memo
+          </button>
+        )}
         <button
           className="w-full text-left px-3 py-1.5 text-small text-[var(--status-revisit)] hover:bg-bg-tertiary transition-colors"
           onClick={(e) => { e.stopPropagation(); onDelete(); }}

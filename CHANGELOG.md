@@ -7,6 +7,26 @@ All notable changes to HYJI will be documented in this file.
 > 1.0.0→1.0 … 1.0.7→1.7). The original git tags are kept and noted next to each entry;
 > installer files and download links are unchanged.
 
+## [3.5] - 2026-12-23
+
+### Added
+
+- **Memos show when you hover the marked text.** Rest the pointer anywhere on the text a memo is attached to and a card with the memo appears next to it; click the text to edit the memo, right-click for *Edit memo* / *Delete memo*. The 📝 icon in the page margin still works as before.
+- **Drag and drop anywhere in the project tree.** Folders and papers can now be dragged freely:
+  - **Papers**: drop on the upper or lower half of another paper to put it before or after that paper (with a blue insertion line); drop on a folder to move it there. Works across folders and with a multi-selection, which keeps its order. Positions are kept by the *Order* sort; under another sort, dropping on a paper moves it into that paper's folder.
+  - **Folders**: drop on the top or bottom edge of a folder to put it before or after it, or on the middle to nest it inside (*A ▸ B ▸ C*, any depth). Drop on *All Papers* to move a folder back to the top level. A folder can't be dropped into itself or its own subfolders.
+  - A collapsed folder opens when you hold a drag over it, and the list scrolls when you drag near its top or bottom edge.
+- **Preferences → Import destination.** Choose where new papers go when no folder is selected: *Unassigned* (default) or a folder you pick. It applies to PDFs opened from Explorer, and to Import PDF / drag-and-drop / Smart Paste while *All Papers* is selected (with a folder selected in the sidebar, that folder is still used). If the chosen folder is deleted, its parent takes over (or Unassigned).
+- Right-clicking a folder now offers **New Subfolder** (was "New Folder", which already created a subfolder but didn't say so).
+
+### Changed
+
+- **Deleting a folder moves its contents up one level** instead of sending its papers to Unassigned and deleting its subfolders: delete *A* inside *RFP* and A's papers and subfolders move into *RFP*. Deleting a top-level folder sends its papers to Unassigned and makes its subfolders top-level folders. Deleting a folder now asks for confirmation and says where its contents will go.
+
+### Fixed
+
+- **Links and citation previews now work under highlights, underlines, strikeouts and memos.** The annotation overlay used to sit on top of the page and swallow the pointer, so a citation such as [51] inside a highlighted sentence could neither be clicked nor show its preview card. The overlay no longer takes pointer events; right-clicking a highlight still offers *Delete*, and text selection across highlighted text is unaffected.
+
 ## [3.4] - 2026-09-29
 
 ### Added

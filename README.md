@@ -59,7 +59,7 @@ Other tools let you manage papers. HYJI lets you **think through** them.
 
 ### Annotating & note-taking
 
-- **Highlights, underlines, strikeouts & memos** — Four colors each, margin memos, and an auto-appearing selection menu after you drag-select.
+- **Highlights, underlines, strikeouts & memos** — Four colors each and an auto-appearing selection menu after you drag-select. Hover a memo's marked text to read the memo in place (click to edit); the 📝 margin icon works too. Links and citation previews keep working under any markup.
 - **Send to Differentiation / Questions** — Selected text becomes a linked bullet in the tracker; the 🔗 icon jumps back to the exact sentence.
 - **True two-way interop** — "Save annotations to PDF" writes standard annotations that Adobe Acrobat and other viewers display and edit; annotations made elsewhere are imported as editable HYJI annotations (Tools → Import Annotations from PDF).
 - **Structured notes** — Summary / Differentiation / Questions bullet editors on top; collapsible metadata (type, authors, venue, DOI ↗, abstract, keywords) below.
@@ -67,7 +67,7 @@ Other tools let you manage papers. HYJI lets you **think through** them.
 ### Organizing
 
 - **Level & Revisit** — ★ / ★★ / ★★★ level plus a ⚑ Revisit flag per paper. Filter chips and sort by either; the dashboard counts them.
-- **Project tree** — Collapsible nested folders with papers inline; drag a paper onto a folder, drag folders to reorder, F2 to rename. "Move to" in the context menu shows the real folder hierarchy.
+- **Project tree** — Folders nest to any depth (right-click → New Subfolder, or drag a folder onto another) with papers inline. Drag and drop anything: a paper before/after another paper or into a folder, a folder before/after another folder or inside it — a blue line shows where it lands. Deleting a folder moves its papers and subfolders up into the parent folder. F2 to rename; "Move to" in the context menu shows the real folder hierarchy.
 - **Multi-select** — Ctrl+click, Shift+click ranges; right-click to move or delete the whole selection, Delete key, drag them all at once.
 - **Swipe gestures** — Drag a paper row left to reveal Delete (all the way for the confirmation directly); drag right to toggle ⚑ Revisit.
 - **Keyword graph** — D3 force-directed graph of keyword co-occurrence (auto-extracted from PDF metadata, editable per paper); click a node to filter, Ctrl+G for full screen.
@@ -83,6 +83,7 @@ Other tools let you manage papers. HYJI lets you **think through** them.
 ### Workspace
 
 - **Three resizable panels** — Sidebar · viewer · tracker with draggable splitters; View → Reset Panel Sizes (or double-click a splitter) restores the defaults. Startup layout preference: research hub or viewer-only.
+- **Import destination** — Preferences chooses where new papers land when no folder is selected: Unassigned (default) or a folder of your choice.
 - **Auto-backup** — Backup folder, interval, only-on-change and keep-last-N rotation in Preferences; a final backup on exit if anything changed.
 - **In-app updates** — Help → Check for Updates… shows what's new and installs the next version in place; an automatic check at launch is available but off by default.
 - **100% local** — SQLite database on your disk. No account, no cloud, no tracking. Works offline forever — and an **Offline mode** switch in Preferences guarantees it.
@@ -243,6 +244,13 @@ Please keep PRs focused — one feature or fix per PR.
 
 The three most recent releases; every release since 0.1 is in [CHANGELOG.md](./CHANGELOG.md) (releases before 2.0 were renumbered to a two-part scheme there — original git tags are unchanged).
 
+### v3.5 (Dec 2026)
+- Hover a memo's marked text to read the memo in place; click to edit
+- Links and citation previews work again inside highlighted / underlined / struck-out / memo text
+- Drag and drop in the project tree: reorder papers and folders, nest folders inside folders (A ▸ B ▸ C)
+- Deleting a folder moves its papers and subfolders into the parent folder (was: Unassigned), after a confirmation
+- Preferences → Import destination: Unassigned (default) or a chosen folder
+
 ### v3.4 (Sep 2026)
 - Hover an in-text citation like [47] to see the referenced paper — first author et al., title, abbreviated venue (e.g. ECCV) and year — in a small card; choose the fields in View → Citation Preview on Hover. Click still jumps to the bibliography with Back to reading
 - Bibliography entries found for every reference link in a 12-paper test library (numbered and author-year styles); field split verified at ≥ 99 % on 343 hand-checked entries
@@ -253,11 +261,7 @@ The three most recent releases; every release since 0.1 is in [CHANGELOG.md](./C
 - Dashboard → Projects shows the folder hierarchy (parent → child, indented, subtree paper counts) instead of flat chips
 - First installer with the 3.2 changes (its CI build had failed on a package-version mismatch)
 
-### v3.2 (Sep 2026)
-- PDFium is now the viewer's only engine: text selection, highlights, links, search, printing and text extraction all use it (pdf.js stays as the selectable classic renderer / automatic fallback). Selection boxes now come from the same engine that draws the glyphs; papers are no longer parsed twice (260 MB volume: ~65 MB main process + ~210 MB WebView while open); any zoom level renders via strip rendering; printing keeps highlight colours and holds nothing in JS memory
-- Help → Check for Updates… (one request to github.com, only when clicked) with in-app download & install; optional check at launch (off by default, disabled in offline mode). Installing a newer .msi over an older one upgrades in place — no uninstall needed
-
-Older releases (3.1 → 0.1) are in the **[full changelog](./CHANGELOG.md)**.
+Older releases (3.2 → 0.1) are in the **[full changelog](./CHANGELOG.md)**.
 
 ---
 

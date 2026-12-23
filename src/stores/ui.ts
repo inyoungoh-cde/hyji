@@ -124,6 +124,11 @@ interface UiState {
   /** View → Citation Preview on Hover (3.4): which fields the card over an
    *  in-text citation link shows. All off = no card. */
   citeFields: CiteFields;
+  /** Preferences → Import destination (3.5): folder that new papers go to
+   *  when no folder is selected in the sidebar. null = Unassigned (default).
+   *  A folder that was deleted since falls back to Unassigned. */
+  importTargetProjectId: string | null;
+  setImportTargetProjectId: (id: string | null) => void;
   focusMode: boolean;
   preFocusState: PreFocusState | null;
 
@@ -212,6 +217,16 @@ export const useUiStore = create<UiState>((set, get) => ({
   pdfiumTextDarkening: loadDarkening("hyji:pdfium-text-darkening", 0),
   pdfRenderEngine: loadPdfRenderEngine(),
   autoFitOnOpen: loadBool("hyji:auto-fit-on-open", true),
+  importTargetProjectId: (() => {
+    try { return localStorage.getItem("hyji:import-target") || null; } catch { return null; }
+  })(),
+  setImportTargetProjectId: (id) => {
+    try {
+      if (id) localStorage.setItem("hyji:import-target", id);
+      else localStorage.removeItem("hyji:import-target");
+    } catch { /* ignore */ }
+    set({ importTargetProjectId: id });
+  },
   citeFields: {
     authors: loadBool("hyji:cite-authors", true),
     title: loadBool("hyji:cite-title", true),

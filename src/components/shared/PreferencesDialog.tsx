@@ -16,6 +16,8 @@ import {
   type PdfRenderEngine,
 } from "../../stores/ui";
 import { useNetworkStore } from "../../stores/network";
+import { useProjectsStore } from "../../stores/projects";
+import { projectsInTreeOrder } from "../../lib/importTarget";
 import { pdfiumStatus, type PdfiumStatus } from "../../lib/pdfium";
 
 // Page rasterizer (v3.0). PDFium hints glyphs like Chrome/Edge's viewer, which
@@ -184,6 +186,8 @@ export function PreferencesDialog({ open, onClose }: PreferencesDialogProps) {
               ))}
             </div>
           </Section>
+
+          <ImportTargetSection />
 
           <Section label="PDF render engine">
             <div className="flex flex-col gap-2">
@@ -406,6 +410,72 @@ export function PreferencesDialog({ open, onClose }: PreferencesDialogProps) {
         </div>
       )}
     </Modal>
+  );
+}
+
+// Where newly imported papers land when no folder is selected in the sidebar
+// (3.5). Applied immediately like the startup layout — not part of Save,
+// which writes the backup config.
+function ImportTargetSection() {
+  const target = useUiStore((s) => s.importTargetProjectId);
+  const setTarget = useUiStore((s) => s.setImportTargetProjectId);
+  const projects = useProjectsStore((s) => s.projects);
+  const folders = projectsInTreeOrder(projects);
+  const missing = !!target && !projects.some((p) => p.id === target);
+  const useFolder = !!target && !missing;
+  const [pick, setPick] = useState<string>(useFolder ? target! : folders[0]?.id ?? "");
+
+  return (
+    <Section label="Import destination">
+      <div className="flex flex-col gap-2">
+        <label className="flex items-start gap-2 text-body text-text-primary cursor-pointer">
+          <input
+            type="radio"
+            name="import-target"
+            checked={!useFolder}
+            onChange={() => setTarget(null)}
+            className="accent-[#58a6ff] mt-0.5"
+          />
+          <span>
+            Unassigned (default)
+            <span className="block text-caption text-text-tertiary">New papers appear under UNASSIGNED at the bottom of the sidebar</span>
+          </span>
+        </label>
+        <label className={`flex items-start gap-2 text-body text-text-primary ${folders.length ? "cursor-pointer" : "opacity-50"}`}>
+          <input
+            type="radio"
+            name="import-target"
+            checked={useFolder}
+            disabled={folders.length === 0}
+            onChange={() => pick && setTarget(pick)}
+            className="accent-[#58a6ff] mt-0.5"
+          />
+          <span className="flex-1 min-w-0">
+            A folder
+            <select
+              value={useFolder ? target! : pick}
+              disabled={folders.length === 0}
+              onChange={(e) => { setPick(e.target.value); setTarget(e.target.value); }}
+              className="mt-1 w-full bg-bg-tertiary text-body text-text-primary rounded px-2 py-1 outline-none border border-transparent focus:border-accent/40 cursor-pointer"
+            >
+              {folders.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {`${"\u00a0\u00a0\u00a0".repeat(f.depth)}${f.depth ? "↳ " : ""}${f.name}`}
+                </option>
+              ))}
+            </select>
+            <span className="block text-caption text-text-tertiary mt-0.5">
+              {folders.length === 0
+                ? "Create a folder first"
+                : "PDFs opened from Explorer, and imports / Smart Paste while “All Papers” is selected"}
+            </span>
+            {missing && (
+              <span className="block text-caption text-status-revisit mt-0.5">The chosen folder was deleted — using Unassigned</span>
+            )}
+          </span>
+        </label>
+      </div>
+    </Section>
   );
 }
 

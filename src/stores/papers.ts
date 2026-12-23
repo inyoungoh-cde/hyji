@@ -14,6 +14,10 @@ interface PapersState {
   deletePapers: (ids: string[]) => Promise<void>;
   movePapers: (ids: string[], projectId: string | null) => Promise<void>;
   reorderPapers: (orderedIds: string[]) => Promise<void>;
+  /** Move papers into a folder (null = Unassigned) and place them, in their
+   *  current relative order, before `beforeId` — or last when it is null.
+   *  Rewrites that folder's manual order (sort "Order"). */
+  placePapers: (ids: string[], projectId: string | null, beforeId: string | null) => Promise<void>;
 }
 
 const placeholders = (n: number) => Array.from({ length: n }, () => "?").join(", ");
@@ -93,6 +97,32 @@ export const usePapersStore = create<PapersState>((set, get) => ({
     await db.execute(
       `UPDATE papers SET project_id = ?, updated_at = datetime('now') WHERE id IN (${placeholders(ids.length)})`,
       [projectId, ...ids]
+    );
+    await get().fetchPapers();
+    markDbDirty();
+  },
+
+  placePapers: async (ids, projectId, beforeId) => {
+    if (ids.length === 0) return;
+    const moving = new Set(ids);
+    const { papers } = get();
+    const order = papers
+      .filter((p) => (p.project_id ?? null) === projectId && !moving.has(p.id))
+      .map((p) => p.id);
+    // Store order = sort_order ASC — the folder's manual order
+    const moved = papers.filter((p) => moving.has(p.id)).map((p) => p.id);
+    let at = beforeId ? order.indexOf(beforeId) : -1;
+    if (at < 0) at = order.length;
+    order.splice(at, 0, ...moved);
+    const db = await getDb();
+    await db.execute(
+      `UPDATE papers SET project_id = ?, updated_at = datetime('now') WHERE id IN (${placeholders(moved.length)})`,
+      [projectId, ...moved]
+    );
+    await db.execute(
+      `UPDATE papers SET sort_order = CASE id ${order.map(() => "WHEN ? THEN ?").join(" ")} END
+       WHERE id IN (${placeholders(order.length)})`,
+      [...order.flatMap((id, i) => [id, i]), ...order]
     );
     await get().fetchPapers();
     markDbDirty();

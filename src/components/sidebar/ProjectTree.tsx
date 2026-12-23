@@ -3,8 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useProjectsStore } from "../../stores/projects";
 import { usePapersStore } from "../../stores/papers";
 import { useUiStore } from "../../stores/ui";
-import { useDragReorder } from "../../hooks/useDragReorder";
-import { usePaperDrag, PAPER_DRAG_UNASSIGNED, SWIPE_MAX } from "../../hooks/usePaperDrag";
+import { useTreeDrag, SWIPE_MAX, type DragItem, type DropHint, type DropZone } from "../../hooks/useTreeDrag";
 import { onMenuEvent, emitMenuEvent } from "../../lib/menuEvents";
 import type { Project, Paper, Level } from "../../types";
 import { LEVEL_COLOR, LEVEL_HINT, LEVEL_RANK, REVISIT_COLOR, REVISIT_HINT, levelStars, normalizeLevel } from "../../lib/level";
@@ -34,8 +33,6 @@ const SWIPE_REVEAL = 64;
 const SWIPE_ACT = 72;
 const SWIPE_FULL = SWIPE_MAX - 12;
 
-const UNASSIGNED_TARGET = PAPER_DRAG_UNASSIGNED;
-
 interface ProjectTreeProps {
   levelFilter: Level | null;
   revisitOnly: boolean;
@@ -58,9 +55,9 @@ interface PaperContextMenu {
 
 type FlatRow =
   | { kind: "all-papers"; count: number }
-  | { kind: "project"; project: Project; depth: number; isCollapsed: boolean; hasPapersOrChildren: boolean; paperCount: number; isPaperDropTarget: boolean }
+  | { kind: "project"; project: Project; depth: number; isCollapsed: boolean; hasPapersOrChildren: boolean; paperCount: number }
   | { kind: "paper"; paper: Paper; indent: number }
-  | { kind: "unassigned-header"; isDropTarget: boolean };
+  | { kind: "unassigned-header" };
 
 export function ProjectTree({
   levelFilter,
@@ -72,9 +69,9 @@ export function ProjectTree({
   onSetSelection,
   searchQuery,
 }: ProjectTreeProps) {
-  const { projects, fetchProjects, createProject, renameProject, deleteProject, reorderProjects, setProjectFolder } =
+  const { projects, fetchProjects, createProject, renameProject, deleteProject, moveProject, setProjectFolder } =
     useProjectsStore();
-  const { papers, fetchPapers, updatePaper, deletePapers, movePapers } = usePapersStore();
+  const { papers, fetchPapers, updatePaper, deletePapers, movePapers, placePapers } = usePapersStore();
   const selectedProjectId = useUiStore((s) => s.selectedProjectId);
   const setSelectedProject = useUiStore((s) => s.setSelectedProject);
   const activePaperId = useUiStore((s) => s.activePaperId);
@@ -102,16 +99,16 @@ export function ProjectTree({
   useEffect(() => { selectedIdsRef.current = selectedIds; }, [selectedIds]);
   const selectionAnchorRef = useRef<string | null>(null);
 
-  // Paper drag (mouse-event based): vertical = move to folder, horizontal = swipe
-  const { draggingPaperId, paperDropTarget, ghostPos, swipe, onPaperMouseDown, onDropZoneEnter, consumeGestureClick } =
-    usePaperDrag(
-      useCallback((paperId, projectId) => {
-        // Dragging a selected paper carries the whole selection along.
-        const sel = selectedIdsRef.current;
-        movePapers(sel.has(paperId) ? [...sel] : [paperId], projectId);
-      }, [movePapers]),
-      (paperId, dx) => handleSwipeEnd(paperId, dx)
-    );
+  // Folder / paper drag (3.5): vertical = drop before / after / into another
+  // row, horizontal on a paper = swipe.
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const { dragging, draggingRef, hint, ghostPos, swipe, onItemMouseDown, setHint, consumeGestureClick } =
+    useTreeDrag({
+      onDrop: (item, h) => handleDrop(item, h),
+      onSwipeEnd: (paperId, dx) => handleSwipeEnd(paperId, dx),
+      scrollRef: scrollContainerRef,
+    });
+  const draggingPaperId = dragging?.kind === "paper" ? dragging.id : null;
 
   // Track last sidebar click to resolve F2 target (project vs paper)
   const lastSidebarClickRef = useRef<{ type: "project" | "paper"; id: string } | null>(null);
@@ -119,10 +116,7 @@ export function ProjectTree({
   const projectInputRef = useRef<HTMLInputElement>(null);
   const paperInputRef = useRef<HTMLInputElement>(null);
 
-  const rootProjects = projects.filter((p) => !p.parent_id);
-  const getIds = useCallback(() => rootProjects.map((p) => p.id), [rootProjects]);
-  const { dragOverId, draggingId, handleMouseDown, handleMouseEnter } =
-    useDragReorder(getIds, reorderProjects);
+  const rootProjects = useMemo(() => projects.filter((p) => !p.parent_id), [projects]);
 
   useEffect(() => { fetchProjects(); fetchPapers(); }, [fetchProjects, fetchPapers]);
 
@@ -202,8 +196,143 @@ export function ProjectTree({
 
   const handleDeleteProject = async (id: string) => {
     setProjectContextMenu(null);
-    if (selectedProjectId === id) setSelectedProject(null);
+    const project = projects.find((p) => p.id === id);
+    if (!project) return;
+    const parent = project.parent_id ? projects.find((p) => p.id === project.parent_id) : undefined;
+    const nPapers = papers.filter((p) => p.project_id === id).length;
+    const nFolders = projects.filter((p) => p.parent_id === id).length;
+    const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
+    let detail = "The folder is empty.";
+    if (nPapers || nFolders) {
+      const what = [nPapers ? plural(nPapers, "paper") : "", nFolders ? plural(nFolders, "subfolder") : ""]
+        .filter(Boolean).join(" and ");
+      detail = parent
+        ? `Its ${what} will move up into "${parent.name}".`
+        : nPapers && nFolders
+          ? `Its ${plural(nPapers, "paper")} will move to Unassigned and its ${plural(nFolders, "subfolder")} to the top level.`
+          : nPapers
+            ? `Its ${what} will move to Unassigned.`
+            : `Its ${what} will move to the top level.`;
+      detail += " Notes and highlights are kept.";
+    }
+    const { ask } = await import("@tauri-apps/plugin-dialog");
+    const ok = await ask(`Delete folder "${project.name}"?\n\n${detail}`, { title: "Delete Folder", kind: "warning" });
+    if (!ok) return;
+    if (selectedProjectId === id) setSelectedProject(project.parent_id ?? null);
     await deleteProject(id);
+  };
+
+  // ── Drag & drop ──
+
+  const isSelfOrDescendant = (targetId: string, folderId: string) => {
+    for (let cur: string | null = targetId; cur; cur = projects.find((p) => p.id === cur)?.parent_id ?? null) {
+      if (cur === folderId) return true;
+    }
+    return false;
+  };
+
+  const movingPaperIds = (item: DragItem) => {
+    const sel = selectedIdsRef.current;
+    return sel.has(item.id) ? [...sel] : [item.id];
+  };
+
+  // What dropping here would do, from the row kind and the pointer's height
+  // in the row. Folders: top band = before, bottom band = after (not on an
+  // open folder, whose next row is its own child), middle = into. Papers:
+  // upper/lower half = before/after under the manual "Order" sort; any other
+  // sort has no positions to drop between, so the paper's folder takes it.
+  const computeHint = (row: FlatRow, e: React.MouseEvent<HTMLDivElement>): DropHint | null => {
+    const item = draggingRef.current;
+    if (!item) return null;
+    const box = e.currentTarget.getBoundingClientRect();
+    const ratio = (e.clientY - box.top) / Math.max(1, box.height);
+    switch (row.kind) {
+      case "all-papers":
+        return item.kind === "project" ? { kind: "top", id: null, zone: "into" } : null;
+      case "unassigned-header":
+        return item.kind === "paper" ? { kind: "unassigned", id: null, zone: "into" } : null;
+      case "project": {
+        const t = row.project;
+        if (item.kind === "paper") return { kind: "project", id: t.id, zone: "into" };
+        if (isSelfOrDescendant(t.id, item.id)) return null;
+        if (ratio < 0.3) return { kind: "project", id: t.id, zone: "before" };
+        const open = !row.isCollapsed && row.hasPapersOrChildren;
+        if (ratio > 0.7 && !open) return { kind: "project", id: t.id, zone: "after" };
+        return { kind: "project", id: t.id, zone: "into" };
+      }
+      case "paper": {
+        const p = row.paper;
+        if (item.kind === "project") {
+          if (!p.project_id || isSelfOrDescendant(p.project_id, item.id)) return null;
+          return { kind: "project", id: p.project_id, zone: "into" };
+        }
+        if (sortBy !== "manual") {
+          return p.project_id ? { kind: "project", id: p.project_id, zone: "into" } : { kind: "unassigned", id: null, zone: "into" };
+        }
+        if (movingPaperIds(item).includes(p.id)) return null;
+        return { kind: "paper", id: p.id, zone: ratio < 0.5 ? "before" : "after" };
+      }
+    }
+  };
+
+  const handleDrop = (item: DragItem, h: DropHint) => {
+    if (item.kind === "paper") {
+      const ids = movingPaperIds(item);
+      if (h.kind === "unassigned") void placePapers(ids, null, null);
+      else if (h.kind === "project" && h.id) void placePapers(ids, h.id, null);
+      else if (h.kind === "paper" && h.id) {
+        const target = papers.find((p) => p.id === h.id);
+        if (!target) return;
+        const folder = target.project_id ?? null;
+        let beforeId: string | null = target.id;
+        if (h.zone === "after") {
+          const order = papers
+            .filter((p) => (p.project_id ?? null) === folder && !ids.includes(p.id))
+            .map((p) => p.id);
+          beforeId = order[order.indexOf(target.id) + 1] ?? null;
+        }
+        void placePapers(ids, folder, beforeId);
+      }
+      return;
+    }
+    if (h.kind === "top") {
+      void moveProject(item.id, null, Number.MAX_SAFE_INTEGER);
+      return;
+    }
+    if (h.kind !== "project" || !h.id) return;
+    const t = projects.find((p) => p.id === h.id);
+    if (!t) return;
+    if (h.zone === "into") {
+      void moveProject(item.id, t.id, Number.MAX_SAFE_INTEGER);
+      setCollapsedProjects((prev) => { const n = new Set(prev); n.delete(t.id); return n; });
+      return;
+    }
+    const parentId = t.parent_id ?? null;
+    const siblings = projects.filter((p) => (p.parent_id ?? null) === parentId && p.id !== item.id).map((p) => p.id);
+    const at = siblings.indexOf(t.id) + (h.zone === "after" ? 1 : 0);
+    void moveProject(item.id, parentId, at);
+  };
+
+  // Hovering "into" a collapsed folder opens it after a moment, so a drop
+  // can reach the folders and papers inside.
+  useEffect(() => {
+    if (!hint || hint.kind !== "project" || hint.zone !== "into" || !hint.id) return;
+    const id = hint.id;
+    if (!collapsedProjects.has(id)) return;
+    const t = setTimeout(() => {
+      setCollapsedProjects((prev) => { const n = new Set(prev); n.delete(id); return n; });
+    }, 650);
+    return () => clearTimeout(t);
+  }, [hint, collapsedProjects]);
+
+  const zoneFor = (row: FlatRow): DropZone | null => {
+    if (!hint) return null;
+    switch (row.kind) {
+      case "all-papers": return hint.kind === "top" ? hint.zone : null;
+      case "unassigned-header": return hint.kind === "unassigned" ? hint.zone : null;
+      case "project": return hint.kind === "project" && hint.id === row.project.id ? hint.zone : null;
+      case "paper": return hint.kind === "paper" && hint.id === row.paper.id ? hint.zone : null;
+    }
   };
 
   const handleSetFolder = async (projectId: string) => {
@@ -347,7 +476,6 @@ export function ProjectTree({
 
   const unassignedPapers = getFilteredPapers(papers.filter((p) => !p.project_id));
   const allFilteredCount = getFilteredPapers(papers).length;
-  const isUnassignedDropTarget = paperDropTarget === UNASSIGNED_TARGET;
 
   // ── Flatten tree into a single row list for virtualization ──
 
@@ -363,7 +491,6 @@ export function ProjectTree({
       const projectPapers = getFilteredPapers(papers.filter((p) => p.project_id === project.id));
       const isCollapsed = collapsedProjects.has(project.id);
       const hasPapersOrChildren = projectPapers.length > 0 || children.length > 0;
-      const isPDT = paperDropTarget === project.id;
 
       rows.push({
         kind: "project",
@@ -372,7 +499,6 @@ export function ProjectTree({
         isCollapsed,
         hasPapersOrChildren,
         paperCount: projectPapers.length,
-        isPaperDropTarget: isPDT,
       });
 
       if (!isCollapsed) {
@@ -391,7 +517,7 @@ export function ProjectTree({
 
     // Unassigned section — always show when there are unassigned papers OR when dragging
     if (unassignedPapers.length > 0 || draggingPaperId) {
-      rows.push({ kind: "unassigned-header", isDropTarget: isUnassignedDropTarget });
+      rows.push({ kind: "unassigned-header" });
       for (const paper of unassignedPapers) {
         rows.push({ kind: "paper", paper, indent: 20 });
       }
@@ -400,7 +526,7 @@ export function ProjectTree({
     return rows;
   }, [
     allFilteredCount, rootProjects, projects, papers, collapsedProjects,
-    paperDropTarget, draggingPaperId, unassignedPapers,
+    draggingPaperId, unassignedPapers,
     getFilteredPapers,
   ]);
 
@@ -469,7 +595,7 @@ export function ProjectTree({
         )}
 
         <div
-          onMouseDown={(e) => !selectMode && !isEditingThis && onPaperMouseDown(e, paper.id)}
+          onMouseDown={(e) => !selectMode && !isEditingThis && onItemMouseDown(e, { kind: "paper", id: paper.id })}
           onClick={(e) => {
             e.stopPropagation();
             if (isEditingThis) return;
@@ -555,7 +681,6 @@ export function ProjectTree({
 
   // ── Virtual scroller ──
 
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
     count: flatRows.length,
     getScrollElement: () => scrollContainerRef.current,
@@ -611,6 +736,7 @@ export function ProjectTree({
         ref={scrollContainerRef}
         className="flex-1 min-h-0 overflow-y-auto px-1"
         onContextMenu={(e) => handleProjectContextMenu(e, null)}
+        onMouseLeave={() => setHint(null)}
         onClick={() => { setProjectContextMenu(null); setPaperContextMenu(null); setSwipeOpenId(null); }}
       >
         <div
@@ -623,6 +749,7 @@ export function ProjectTree({
                 key={virtualRow.key}
                 data-index={virtualRow.index}
                 ref={virtualizer.measureElement}
+                onMouseMove={dragging ? (e) => setHint(computeHint(row, e)) : undefined}
                 style={{
                   position: "absolute",
                   top: 0,
@@ -634,44 +761,43 @@ export function ProjectTree({
                 {row.kind === "all-papers" && (
                   <div
                     className={`flex items-center gap-1.5 px-2 py-1 rounded cursor-pointer text-body transition-colors duration-150 ${
-                      selectedProjectId === null ? "bg-bg-tertiary text-text-primary" : "hover:bg-bg-tertiary text-text-secondary"
+                      zoneFor(row) === "into"
+                        ? "bg-accent/15 outline outline-1 outline-accent/60 text-text-primary"
+                        : selectedProjectId === null ? "bg-bg-tertiary text-text-primary" : "hover:bg-bg-tertiary text-text-secondary"
                     }`}
                     onClick={(e) => { e.stopPropagation(); setSelectedProject(null); }}
                   >
                     <span className="text-caption text-text-tertiary w-3">◉</span>
-                    <span>All Papers</span>
-                    {row.count > 0 && (
+                    <span>{zoneFor(row) === "into" ? "Move to top level" : "All Papers"}</span>
+                    {row.count > 0 && zoneFor(row) !== "into" && (
                       <span className="text-caption text-text-tertiary ml-auto">{row.count}</span>
                     )}
                   </div>
                 )}
 
                 {row.kind === "project" && (() => {
-                  const { project, depth, isCollapsed, hasPapersOrChildren, paperCount, isPaperDropTarget: isPDT } = row;
+                  const { project, depth, isCollapsed, hasPapersOrChildren, paperCount } = row;
                   const isEditing = editingId === project.id;
                   const isSelected = selectedProjectId === project.id;
-                  const isDragOver = dragOverId === project.id;
-                  const isDragging = draggingId === project.id;
+                  const isPDT = zoneFor(row) === "into";
+                  const isDragging = dragging?.kind === "project" && dragging.id === project.id;
 
                   return (
                     <div
-                      onMouseDown={(e) => !isEditing && handleMouseDown(e, project.id)}
-                      onMouseEnter={() => { handleMouseEnter(project.id); onDropZoneEnter(project.id); }}
+                      onMouseDown={(e) => !isEditing && onItemMouseDown(e, { kind: "project", id: project.id })}
                       className={`flex items-center gap-1 px-2 py-1 rounded cursor-pointer group transition-colors duration-150 ${
                         isPDT
-                          ? "bg-accent/15 border border-accent/60"
-                          : isDragOver
-                            ? "bg-accent/10 border border-accent"
-                            : isDragging
-                              ? "opacity-50"
-                              : isSelected
-                                ? "bg-bg-tertiary text-text-primary"
-                                : "hover:bg-bg-tertiary text-text-secondary"
+                          ? "bg-accent/15 outline outline-1 outline-accent/60"
+                          : isDragging
+                            ? "opacity-50"
+                            : isSelected
+                              ? "bg-bg-tertiary text-text-primary"
+                              : "hover:bg-bg-tertiary text-text-secondary"
                       }`}
                       style={{ paddingLeft: `${8 + depth * 16}px` }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (!draggingId) {
+                        if (!consumeGestureClick()) {
                           setSelectedProject(project.id);
                           lastSidebarClickRef.current = { type: "project", id: project.id };
                           if (hasPapersOrChildren) toggleCollapse(project.id);
@@ -718,16 +844,29 @@ export function ProjectTree({
 
                 {row.kind === "paper" && renderPaperItem(row.paper, row.indent)}
 
+                {(() => {
+                  const z = zoneFor(row);
+                  if (z !== "before" && z !== "after") return null;
+                  const left = row.kind === "project" ? 8 + row.depth * 16 : row.kind === "paper" ? row.indent : 8;
+                  return (
+                    <div
+                      className="absolute right-1 h-[2px] rounded-full bg-accent pointer-events-none"
+                      style={{ left, [z === "before" ? "top" : "bottom"]: -1 }}
+                    >
+                      <span className="absolute -left-[3px] -top-[2px] w-[6px] h-[6px] rounded-full bg-accent" />
+                    </div>
+                  );
+                })()}
+
                 {row.kind === "unassigned-header" && (
                   <div
-                    onMouseEnter={() => onDropZoneEnter(UNASSIGNED_TARGET)}
                     className={`flex items-center gap-1 px-2 py-1 mt-1 rounded transition-colors ${
-                      row.isDropTarget ? "bg-accent/10 border border-accent/40" : ""
+                      zoneFor(row) === "into" ? "bg-accent/10 outline outline-1 outline-accent/40" : ""
                     }`}
                   >
                     <span className="w-3 text-caption text-text-tertiary">—</span>
                     <span className="text-caption font-bold uppercase tracking-wider text-text-tertiary">
-                      {row.isDropTarget ? "Drop to unassign" : "Unassigned"}
+                      {zoneFor(row) === "into" ? "Drop to unassign" : "Unassigned"}
                     </span>
                   </div>
                 )}
@@ -748,7 +887,7 @@ export function ProjectTree({
         >
           <button className="w-full text-left px-3 py-1.5 text-body hover:bg-bg-tertiary text-text-primary transition-colors"
             onClick={() => handleNewFolder(projectContextMenu.projectId)}>
-            New Folder
+            {projectContextMenu.projectId ? "New Subfolder" : "New Folder"}
           </button>
           {projectContextMenu.projectId && (
             <>
@@ -780,6 +919,14 @@ export function ProjectTree({
       )}
 
       {/* Paper drag ghost */}
+      {ghostPos && dragging?.kind === "project" && (
+        <div
+          className="fixed z-[9999] pointer-events-none bg-bg-secondary border border-accent/60 rounded px-2 py-1 text-body text-text-primary opacity-80 max-w-[200px] truncate shadow-lg"
+          style={{ left: ghostPos.x, top: ghostPos.y }}
+        >
+          📁 {projects.find((p) => p.id === dragging.id)?.name ?? ""}
+        </div>
+      )}
       {ghostPos && draggingPaperId && (() => {
         const n = selectedIds.has(draggingPaperId) ? selectedIds.size : 1;
         return (

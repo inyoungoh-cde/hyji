@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { Modal } from "./Modal";
 import { usePapersStore } from "../../stores/papers";
 import { useProjectsStore } from "../../stores/projects";
+import { resolveImportTarget, projectsInTreeOrder } from "../../lib/importTarget";
 import { useUiStore } from "../../stores/ui";
 import { extractPdfMeta } from "../../lib/pdfMeta";
 
@@ -25,13 +26,14 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
   const activePaper = papers.find((p) => p.id === activePaperId);
   const { projects } = useProjectsStore();
 
-  // Target project defaults to currently selected project (null = unassigned)
-  const [targetProjectId, setTargetProjectId] = useState<string | null>(selectedProjectId);
+  // Target: the folder selected in the sidebar, else Preferences → Import
+  // destination, else Unassigned (resolveImportTarget).
+  const importPref = useUiStore((s) => s.importTargetProjectId);
+  const [targetProjectId, setTargetProjectId] = useState<string | null>(() => resolveImportTarget(selectedProjectId));
 
-  // Sync target project when selected project changes (e.g. user switches folder while dialog is open)
   useEffect(() => {
-    setTargetProjectId(selectedProjectId);
-  }, [selectedProjectId]);
+    setTargetProjectId(resolveImportTarget(selectedProjectId));
+  }, [selectedProjectId, importPref, open]);
 
   const targetProject = projects.find((p) => p.id === targetProjectId) ?? null;
 
@@ -253,11 +255,9 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
               className="w-full bg-bg-tertiary text-body text-text-primary rounded px-2 py-1.5 outline-none border border-transparent focus:border-accent/40 transition-colors cursor-pointer"
             >
               <option value="">— Unassigned —</option>
-              {projects.map((proj) => (
+              {projectsInTreeOrder(projects).map((proj) => (
                 <option key={proj.id} value={proj.id}>
-                  {proj.parent_id
-                    ? `  ↳ ${proj.name}`
-                    : proj.name}
+                  {`${"\u00a0\u00a0\u00a0".repeat(proj.depth)}${proj.depth ? "↳ " : ""}${proj.name}`}
                 </option>
               ))}
             </select>

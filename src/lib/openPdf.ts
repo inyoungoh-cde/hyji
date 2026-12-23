@@ -1,6 +1,7 @@
 import { extractPdfMeta } from "./pdfMeta";
 import { usePapersStore } from "../stores/papers";
 import { useUiStore } from "../stores/ui";
+import { resolveImportTarget } from "./importTarget";
 
 function normalizePath(p: string): string {
   return p.replace(/\//g, "\\").toLowerCase();
@@ -9,7 +10,8 @@ function normalizePath(p: string): string {
 /**
  * Open a PDF file path as a viewer tab. If a paper already references this
  * file, its tab is (re)activated instead of creating a duplicate entry;
- * otherwise the PDF is imported as an unassigned linked paper.
+ * otherwise the PDF is imported as a linked paper into the Preferences
+ * import destination (Unassigned by default).
  * Used by file association (double-click in Explorer) and by the
  * single-instance handler when a second HYJI launch forwards its argv.
  */
@@ -46,6 +48,6 @@ async function doImportOrOpen(path: string): Promise<void> {
   const meta = await extractPdfMeta(path).catch(() => ({ title: "" }));
   const filename = path.split(/[/\\]/).pop() ?? "Untitled";
   const title = meta.title || filename.replace(/\.pdf$/i, "");
-  const paper = await papersStore.createPaper(title, null, path, "link");
+  const paper = await papersStore.createPaper(title, resolveImportTarget(null), path, "link");
   useUiStore.getState().setActivePaper(paper.id);
 }

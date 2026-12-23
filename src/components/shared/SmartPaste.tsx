@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { resolveImportTarget } from "../../lib/importTarget";
 import { Modal } from "./Modal";
 import { parseInput, type ParsedPaper } from "../../lib/parser";
 import { usePapersStore } from "../../stores/papers";
@@ -69,7 +70,7 @@ export function SmartPaste({ open, onClose, initialText = "" }: SmartPasteProps)
 
   const handleCreateNew = async () => {
     if (!parsed) return;
-    const paper = await createPaper(parsed.title, selectedProjectId);
+    const paper = await createPaper(parsed.title, resolveImportTarget(selectedProjectId));
     await applyToPaper(paper.id);
   };
 

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useCallback, forwardRef, useImperativeHandle } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import type { PDFDocumentProxy } from "pdfjs-dist";
-import { HighlightLayer } from "./HighlightLayer";
+import { HighlightLayer, AnnotationMenu, hitTestAnnotations, annotationMenuLabel } from "./HighlightLayer";
+import { MemoPeek } from "./MemoPeek";
 import { openPdfDocument } from "../../lib/pdfSource";
 import {
   pdfiumStatus,
@@ -502,6 +503,13 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
     data: CitePreviewData;
     anchor: { left: number; top: number; right: number; bottom: number };
   } | null>(null);
+  // Memo hover card + annotation right-click menu (3.5). Both are hit-tested
+  // at the page level so the overlay never blocks links underneath.
+  const [memoPeek, setMemoPeek] = useState<{
+    annotation: Annotation;
+    anchor: { left: number; top: number; right: number; bottom: number };
+  } | null>(null);
+  const [annMenu, setAnnMenu] = useState<{ x: number; y: number; annotation: Annotation } | null>(null);
   const searchCache = useRef<Map<number, { query: string; matches: PdfiumSearchMatch[] }>>(new Map());
   const searchGen = useRef(0);
   // Props read from inside render callbacks go through refs: a changed
@@ -1500,6 +1508,16 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
   }, [pdfiumDoc, searchQuery, searchIndex, onSearchResults]);
 
 
+  const hasTextSelection = () => {
+    const sel = window.getSelection();
+    return !!sel && !sel.isCollapsed && !!sel.toString().trim();
+  };
+
+  const hitAt = (e: React.MouseEvent<HTMLDivElement>, pageNum: number, only?: Annotation["type"]) => {
+    const box = e.currentTarget.getBoundingClientRect();
+    return hitTestAnnotations(annotations, pageNum, scale, e.clientX - box.left, e.clientY - box.top, only);
+  };
+
   // Shared logic: read current selection and fire onContextMenu.
   // Used by both mouseup (auto-show) and right-click handlers.
   //
@@ -1595,6 +1613,7 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
       className={`flex-1 overflow-y-auto bg-[#525659] hyji-pdf-scroll ${pdfDarkMode ? "hyji-pdf-dark" : ""}`}
       onScroll={(e) => {
         if (citeCard) hideCite();
+        if (memoPeek) setMemoPeek(null);
         if (loadedFileRef.current === filePath) {
           scrollMemory.set(filePath, e.currentTarget.scrollTop);
         }
@@ -1610,6 +1629,26 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
       }}
     >
         {citeCard && <CitePreview data={citeCard.data} fields={citeFields} anchor={citeCard.anchor} inverted={pdfDarkMode} />}
+        {memoPeek && !citeCard && (
+          <MemoPeek
+            text={memoPeek.annotation.memo_text}
+            color={memoPeek.annotation.color}
+            anchor={memoPeek.anchor}
+            inverted={pdfDarkMode}
+          />
+        )}
+        {annMenu && (
+          <AnnotationMenu
+            x={annMenu.x}
+            y={annMenu.y}
+            label={annotationMenuLabel(annMenu.annotation)}
+            onEdit={annMenu.annotation.type === "memo"
+              ? () => { const a = annMenu.annotation; setAnnMenu(null); onMemoOpen(a.id, annMenu.x + 8, annMenu.y + 8); }
+              : undefined}
+            onDelete={() => { const id = annMenu.annotation.id; setAnnMenu(null); onAnnotationDelete(id); }}
+            onClose={() => setAnnMenu(null)}
+          />
+        )}
         <div className="flex flex-col items-center gap-3 py-4 hyji-pdf-pages">
           {pages.length === 0 && (
             <div className="flex items-center justify-center py-24">
@@ -1634,7 +1673,42 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
                 e.preventDefault();
                 // Cancel any pending mouseup-triggered menu; right-click takes priority.
                 if (selectionTimerRef.current) clearTimeout(selectionTimerRef.current);
-                fireContextMenuFromSelection(e.clientX, e.clientY);
+                if (hasTextSelection()) {
+                  fireContextMenuFromSelection(e.clientX, e.clientY);
+                  return;
+                }
+                const hit = hitAt(e, p.pageNum);
+                if (hit) {
+                  setMemoPeek(null);
+                  setAnnMenu({ x: e.clientX, y: e.clientY, annotation: hit.annotation });
+                }
+              }}
+              onMouseMove={(e) => {
+                if (e.buttons !== 0 || (e.target as Element).closest?.(".linkAnnotation")) {
+                  if (memoPeek) setMemoPeek(null);
+                  return;
+                }
+                const hit = hitAt(e, p.pageNum, "memo");
+                if (!hit) {
+                  if (memoPeek) setMemoPeek(null);
+                  return;
+                }
+                if (memoPeek?.annotation.id === hit.annotation.id) return;
+                const box = e.currentTarget.getBoundingClientRect();
+                const left = Math.min(...hit.rects.map((r) => r.x)) * scale + box.left;
+                const top = Math.min(...hit.rects.map((r) => r.y)) * scale + box.top;
+                const right = Math.max(...hit.rects.map((r) => r.x + r.w)) * scale + box.left;
+                const bottom = Math.max(...hit.rects.map((r) => r.y + r.h)) * scale + box.top;
+                setMemoPeek({ annotation: hit.annotation, anchor: { left, top, right, bottom } });
+              }}
+              onMouseLeave={() => { if (memoPeek) setMemoPeek(null); }}
+              onClick={(e) => {
+                if (e.button !== 0 || hasTextSelection()) return;
+                if ((e.target as Element).closest?.(".linkAnnotation, button")) return;
+                const hit = hitAt(e, p.pageNum, "memo");
+                if (!hit) return;
+                setMemoPeek(null);
+                onMemoOpen(hit.annotation.id, e.clientX + 8, e.clientY + 8);
               }}
             >
               {/* Imperative canvas + text layer rendered here */}
