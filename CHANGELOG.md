@@ -7,6 +7,25 @@ All notable changes to HYJI will be documented in this file.
 > 1.0.0→1.0 … 1.0.7→1.7). The original git tags are kept and noted next to each entry;
 > installer files and download links are unchanged.
 
+## [3.6] - 2026-12-24
+
+### Added
+
+- **PDFs stay connected when you rename or move them.** HYJI now remembers which file a paper uses, not only its path. Rename the PDF, move it to another folder, rename or move the folder it is in (or any folder above it), even swap two file names: as long as it stays on the same drive, the paper follows it, with a one-line notice. This is checked at launch, when you return to the HYJI window and when you open a paper. A project's PDF folder is followed the same way.
+- **A clear screen when a PDF can't be found**, instead of *Failed to load PDF* with a system error. It shows the last known location, looks for the file near it, and offers *Reconnect* or *Locate file…*. It also tells you when the file is in the Recycle Bin or its drive is not connected. Notes, highlights and memos are kept.
+- **Tools → Find Missing PDFs…** lists every paper whose PDF is gone, with the new location found for it, and reconnects them all at once. *Search a folder…* looks somewhere else, for example on another drive. A file counts as found when its contents are identical, or when your highlighted sentences, the first page or the title match; a file that only has the same name is listed but not ticked.
+
+### Fixed
+
+- **Opening a renamed or moved PDF from Explorer, or importing it again, no longer creates a second entry** — it reconnects the paper you already have.
+- **"Copy into project" no longer overwrites a different PDF with the same file name.** The new one is saved as *name (2).pdf*.
+
+### Notes
+
+- Papers added before 3.6 are recorded the first time 3.6 starts. PDFs that were moved before that are found by file name, so one that was also renamed has to be located by hand once.
+- After a move to another drive, HYJI finds the PDF by its contents when you search the new folder or open the file.
+- All of this happens on your computer; nothing is sent anywhere.
+
 ## [3.5] - 2026-12-23
 
 ### Added

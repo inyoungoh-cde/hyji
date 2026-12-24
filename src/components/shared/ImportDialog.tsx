@@ -5,6 +5,7 @@ import { useProjectsStore } from "../../stores/projects";
 import { resolveImportTarget, projectsInTreeOrder } from "../../lib/importTarget";
 import { useUiStore } from "../../stores/ui";
 import { extractPdfMeta } from "../../lib/pdfMeta";
+import { copyIntoProject, reclaimPaper } from "../../lib/relocate";
 
 interface ImportDialogProps {
   open: boolean;
@@ -78,14 +79,7 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
 
     if (storageMode === "copy") {
       try {
-        const { copyFile, mkdir } = await import("@tauri-apps/plugin-fs");
-        const { appDataDir, join } = await import("@tauri-apps/api/path");
-        const filename = filePath.split(/[/\\]/).pop() ?? "paper.pdf";
-        const baseDir = targetProject?.folder_path || (await appDataDir());
-        const pdfsDir = await join(baseDir, "pdfs");
-        await mkdir(pdfsDir, { recursive: true });
-        finalPath = await join(pdfsDir, filename);
-        await copyFile(filePath, finalPath);
+        finalPath = await copyIntoProject(filePath, targetProject?.folder_path);
       } catch (err) {
         console.error("Copy failed, falling back to link:", err);
       }
@@ -115,7 +109,7 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
 
     // Already in the library? Activate the existing paper instead of creating
     // a duplicate row — notes/highlights would otherwise split across two records.
-    const existing = findByPdfPath(filePath);
+    const existing = findByPdfPath(filePath) ?? (await reclaimPaper(filePath));
     if (existing) {
       setActivePaper(existing.id);
       handleClose();
@@ -128,14 +122,7 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
     let finalPath = filePath;
     if (storageMode === "copy") {
       try {
-        const { copyFile, mkdir } = await import("@tauri-apps/plugin-fs");
-        const { appDataDir, join } = await import("@tauri-apps/api/path");
-        const filename = filePath.split(/[/\\]/).pop() ?? "paper.pdf";
-        const baseDir = targetProject?.folder_path || (await appDataDir());
-        const pdfsDir = await join(baseDir, "pdfs");
-        await mkdir(pdfsDir, { recursive: true });
-        finalPath = await join(pdfsDir, filename);
-        await copyFile(filePath, finalPath);
+        finalPath = await copyIntoProject(filePath, targetProject?.folder_path);
       } catch (err) {
         console.error("Copy failed, falling back to link:", err);
       }

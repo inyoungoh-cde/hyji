@@ -4,6 +4,7 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import { HighlightLayer, AnnotationMenu, hitTestAnnotations, annotationMenuLabel } from "./HighlightLayer";
 import { MemoPeek } from "./MemoPeek";
 import { openPdfDocument } from "../../lib/pdfSource";
+import { scrollMemory } from "../../lib/scrollMemory";
 import {
   pdfiumStatus,
   pdfiumOpen,
@@ -86,10 +87,6 @@ export interface PdfCanvasHandle {
   /** Smooth-scroll the PDF viewer to a specific scrollTop value. */
   scrollToY: (y: number) => void;
 }
-
-// Per-file scroll memory so switching viewer tabs returns to the position
-// the user was reading. Session-scoped by design (not persisted).
-const scrollMemory = new Map<string, number>();
 
 // Largest RGBA payload requested from PDFium in one IPC call. Bigger pages
 // (zoom 4 on a 125 % monitor is ~30 MB for a letter page) are rendered in

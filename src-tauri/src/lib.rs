@@ -1,5 +1,6 @@
 mod backup;
 mod commands;
+mod locate;
 pub mod pdfium;
 
 use std::sync::Mutex;
@@ -102,6 +103,8 @@ pub fn run() {
             commands::http_get_text,
             commands::file_size,
             commands::read_file_range,
+            locate::check_files,
+            locate::search_files,
             pdfium::pdfium_status,
             pdfium::pdfium_open,
             pdfium::pdfium_close,
@@ -234,6 +237,7 @@ pub fn run() {
                 .text("regen-keywords", "Regenerate Keywords")
                 .text("import-annotations", "Import Annotations from PDF...")
                 .text("rebuild-search-index", "Rebuild Search Index...")
+                .text("find-missing", "Find Missing PDFs...")
                 .separator()
                 .item(&auto_fit_item)
                 .separator()

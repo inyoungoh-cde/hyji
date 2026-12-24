@@ -2,10 +2,7 @@ import { extractPdfMeta } from "./pdfMeta";
 import { usePapersStore } from "../stores/papers";
 import { useUiStore } from "../stores/ui";
 import { resolveImportTarget } from "./importTarget";
-
-function normalizePath(p: string): string {
-  return p.replace(/\//g, "\\").toLowerCase();
-}
+import { normalizePath, reclaimPaper } from "./relocate";
 
 /**
  * Open a PDF file path as a viewer tab. If a paper already references this
@@ -37,9 +34,11 @@ async function doImportOrOpen(path: string): Promise<void> {
   }
 
   const target = normalizePath(path);
-  const existing = usePapersStore
-    .getState()
-    .papers.find((p) => p.pdf_path && normalizePath(p.pdf_path) === target);
+  const existing =
+    usePapersStore
+      .getState()
+      .papers.find((p) => p.pdf_path && normalizePath(p.pdf_path) === target) ??
+    (await reclaimPaper(path));
   if (existing) {
     useUiStore.getState().setActivePaper(existing.id);
     return;

@@ -20,6 +20,10 @@ import { useNetworkStore } from "./stores/network";
 import { useUpdaterStore } from "./stores/updater";
 import { emitMenuEvent, onMenuEvent } from "./lib/menuEvents";
 import { importOrOpenPdf } from "./lib/openPdf";
+import { syncFileLocations } from "./lib/relocate";
+import { useFileStatusStore } from "./stores/fileStatus";
+import { MissingPdfsDialog } from "./components/shared/MissingPdfsDialog";
+import { FileNotice } from "./components/shared/FileNotice";
 
 const SIDEBAR_MIN = 160;
 const SIDEBAR_MAX = 320;
@@ -59,8 +63,25 @@ export default function App() {
   // App-level data bootstrap. Panels can start hidden (viewer-only layout),
   // so loading papers/projects must never depend on Sidebar being mounted.
   useEffect(() => {
-    usePapersStore.getState().fetchPapers().catch(console.error);
-    useProjectsStore.getState().fetchProjects().catch(console.error);
+    Promise.all([
+      usePapersStore.getState().fetchPapers(),
+      useProjectsStore.getState().fetchProjects(),
+    ])
+      .then(() => syncFileLocations())
+      .catch(console.error);
+  }, []);
+
+  // PDFs are usually renamed or moved in Explorer while HYJI is open —
+  // re-check when the user comes back to the window.
+  useEffect(() => {
+    let last = Date.now();
+    const onFocus = () => {
+      if (Date.now() - last < 5000) return;
+      last = Date.now();
+      syncFileLocations().catch(console.error);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   }, []);
 
   // Keywords follow the paper set: fetch + auto-extract for papers that have
@@ -85,9 +106,11 @@ export default function App() {
   useEffect(() => {
     if (papers.length === 0) return;
     const t = setTimeout(() => {
-      ensureLibraryIndexed(papers).catch((e) =>
-        console.warn("[hyji fts] background indexing failed:", e)
-      );
+      // Locations first (also records new papers' file identity), and the
+      // store's current rows: paths may have been updated since this ran.
+      syncFileLocations()
+        .then(() => ensureLibraryIndexed(usePapersStore.getState().papers))
+        .catch((e) => console.warn("[hyji fts] background indexing failed:", e));
     }, 4000);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -103,6 +126,7 @@ export default function App() {
       onMenuEvent("check-updates", () => { useUpdaterStore.getState().runCheck(); }),
       onMenuEvent("shortcuts", () => setShortcutsOpen(true)),
       onMenuEvent("preferences", () => setPreferencesOpen(true)),
+      onMenuEvent("find-missing", () => useFileStatusStore.getState().openDialog()),
       onMenuEvent("find-paper", () => useUiStore.getState().openSearchOverlay("library")),
       onMenuEvent("github", () => shellOpen("https://github.com/inyoungoh-cde/hyji")),
       onMenuEvent("text-size-normal", () => setTextSize("normal")),
@@ -296,6 +320,8 @@ export default function App() {
       <PreferencesDialog open={preferencesOpen} onClose={() => setPreferencesOpen(false)} />
       <GlobalSearch />
       <UpdateDialog />
+      <MissingPdfsDialog />
+      <FileNotice />
     </div>
   );
 }

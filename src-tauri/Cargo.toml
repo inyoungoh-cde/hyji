@@ -1,6 +1,6 @@
 [package]
 name = "hyji"
-version = "3.5.0"
+version = "3.6.0"
 description = "Highlight Your Journey of Insights — Desktop research hub for academic papers"
 authors = ["HYJI"]
 edition = "2021"
@@ -30,3 +30,8 @@ tokio = { version = "1", features = ["time", "sync"] }
 # scripts/fetch-pdfium.mjs and bundled as a resource; the app runs without it.
 image = { version = "0.25", default-features = false, features = ["png"] }
 pdfium-render = { version = "0.9.4", default-features = false, features = ["pdfium_latest", "image_025", "thread_safe"] }
+# File identity (3.6): ids that survive renames/moves, content fingerprints.
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }

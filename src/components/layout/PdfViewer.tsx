@@ -17,6 +17,9 @@ import type { PdfContextInfo, PdfDocInfo } from "../pdf/PdfCanvas";
 import type { PdfContextMenuState } from "../pdf/ContextMenu";
 import { MemoEditor } from "../pdf/MemoEditor";
 import { Dashboard } from "../home/Dashboard";
+import { MissingPdf } from "../pdf/MissingPdf";
+import { useFileStatusStore } from "../../stores/fileStatus";
+import { syncFileLocations } from "../../lib/relocate";
 
 const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 
@@ -638,6 +641,7 @@ export function PdfViewer() {
           await db.execute("DELETE FROM annotations");
           await db.execute("DELETE FROM papers");
           await db.execute("DELETE FROM projects");
+          await db.execute("DELETE FROM file_identity");
           // Open tabs reference deleted papers — clear them before reload
           try { localStorage.removeItem("hyji:open-tabs"); } catch { /* ignore */ }
           await message("All data cleared. HYJI will now restart.", { title: "Reset complete", kind: "info" });
@@ -662,7 +666,7 @@ export function PdfViewer() {
         if (!srcPath || Array.isArray(srcPath)) return;
 
         const confirmed = await ask(
-          "This will replace all current data (papers, notes, highlights) with the backup.\n\nThe app will reload automatically.\n\n⚠ Note: PDF files are stored separately and are not included in the backup. If PDF files have moved since the backup was made, they will not open correctly after restore.\n\nContinue?",
+          "This will replace all current data (papers, notes, highlights) with the backup.\n\nThe app will reload automatically.\n\n⚠ Note: PDF files are stored separately and are not included in the backup. If PDF files have moved since the backup was made, use Tools → Find Missing PDFs after the restore.\n\nContinue?",
           { title: "Restore from Backup", kind: "warning" }
         );
         if (!confirmed) return;
@@ -717,6 +721,11 @@ export function PdfViewer() {
   }, []);
 
   const hasPdf = !!activePaper?.pdf_path;
+  const problem = useFileStatusStore((s) => (activePaperId ? s.problems[activePaperId] : undefined));
+  // The file may have been renamed or moved since the last check.
+  useEffect(() => {
+    if (activePaperId && hasPdf) syncFileLocations([activePaperId]).catch(console.error);
+  }, [activePaperId, hasPdf]);
   const setActivePaper = useUiStore.getState().setActivePaper;
   // Tabs in order; papers may still be loading at startup, so unresolved ids
   // are simply not rendered yet (they appear once fetchPapers completes).
@@ -808,7 +817,7 @@ export function PdfViewer() {
         />
       )}
 
-      {activePaper && hasPdf && (
+      {activePaper && hasPdf && !problem && (
         <Toolbar
           currentPage={currentPage}
           totalPages={totalPages}
@@ -858,7 +867,8 @@ export function PdfViewer() {
         />
       )}
 
-      {activePaper && hasPdf && (
+      {activePaper && hasPdf && problem && <MissingPdf paper={activePaper} problem={problem} />}
+      {activePaper && hasPdf && !problem && (
         <PdfCanvas
           key={`${activePaper.id}:${pdfReloadNonce}`}
           ref={pdfCanvasRef}

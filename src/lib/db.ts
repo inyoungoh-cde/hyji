@@ -95,6 +95,21 @@ async function runMigrations(db: Database): Promise<void> {
     );
   `);
 
+  // 3.6 — what a PDF (or a project's PDF folder) is, independent of its path:
+  // file-system id + content fingerprint. See lib/relocate.ts.
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS file_identity (
+      kind TEXT NOT NULL CHECK(kind IN ('paper','project')),
+      owner_id TEXT NOT NULL,
+      volume TEXT NOT NULL,
+      file_id TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      mtime INTEGER NOT NULL,
+      fingerprint TEXT NOT NULL,
+      PRIMARY KEY (kind, owner_id)
+    );
+  `);
+
   // Indexes
   await db.execute(`CREATE INDEX IF NOT EXISTS idx_papers_project ON papers(project_id);`);
   await db.execute(`CREATE INDEX IF NOT EXISTS idx_annotations_paper ON annotations(paper_id);`);

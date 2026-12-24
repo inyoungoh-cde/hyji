@@ -83,6 +83,7 @@ Other tools let you manage papers. HYJI lets you **think through** them.
 ### Workspace
 
 - **Three resizable panels** — Sidebar · viewer · tracker with draggable splitters; View → Reset Panel Sizes (or double-click a splitter) restores the defaults. Startup layout preference: research hub or viewer-only.
+- **PDFs stay connected** — Rename or move a PDF, or any folder above it, and the paper follows it (same drive). For anything else, Tools → Find Missing PDFs… finds the new locations and reconnects them in one step, with notes and highlights intact.
 - **Import destination** — Preferences chooses where new papers land when no folder is selected: Unassigned (default) or a folder of your choice.
 - **Auto-backup** — Backup folder, interval, only-on-change and keep-last-N rotation in Preferences; a final backup on exit if anything changed.
 - **In-app updates** — Help → Check for Updates… shows what's new and installs the next version in place; an automatic check at launch is available but off by default.
@@ -244,6 +245,12 @@ Please keep PRs focused — one feature or fix per PR.
 
 The three most recent releases; every release since 0.1 is in [CHANGELOG.md](./CHANGELOG.md) (releases before 2.0 were renumbered to a two-part scheme there — original git tags are unchanged).
 
+### v3.6 (Dec 2026)
+
+- PDFs stay connected after renaming or moving the file or its folders
+- Tools → Find Missing PDFs…: find and reconnect all lost PDFs at once; a clear screen instead of "Failed to load PDF"
+- A renamed PDF opened from Explorer no longer becomes a second entry; "Copy into project" never overwrites another PDF
+
 ### v3.5 (Dec 2026)
 - Hover a memo's marked text to read the memo in place; click to edit
 - Links and citation previews work again inside highlighted / underlined / struck-out / memo text
@@ -256,12 +263,7 @@ The three most recent releases; every release since 0.1 is in [CHANGELOG.md](./C
 - Bibliography entries found for every reference link in a 12-paper test library (numbered and author-year styles); field split verified at ≥ 99 % on 343 hand-checked entries
 - Venue name list extended to 302 entries with common aliases
 
-### v3.3 (Sep 2026)
-- Tools → Auto Fit Width on Open (on by default): papers open at fit-width; uncheck to open at 1:1
-- Dashboard → Projects shows the folder hierarchy (parent → child, indented, subtree paper counts) instead of flat chips
-- First installer with the 3.2 changes (its CI build had failed on a package-version mismatch)
-
-Older releases (3.2 → 0.1) are in the **[full changelog](./CHANGELOG.md)**.
+Older releases (3.3 → 0.1) are in the **[full changelog](./CHANGELOG.md)**.
 
 ---
 

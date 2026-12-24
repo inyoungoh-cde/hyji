@@ -97,6 +97,24 @@ export async function deletePaperIndex(paperId: string): Promise<void> {
   await db.execute("DELETE FROM fts_index_meta WHERE paper_id = ?", [paperId]);
 }
 
+/** The paper's file moved but is the same document: keep its index. */
+export async function movePaperIndex(paperId: string, path: string): Promise<void> {
+  if (!(await ensureTables())) return;
+  const db = await getDb();
+  await db.execute("UPDATE fts_index_meta SET pdf_path = ? WHERE paper_id = ?", [path, paperId]);
+}
+
+/** Indexed text of one page ("" when the paper isn't indexed). */
+export async function indexedPageText(paperId: string, page: number): Promise<string> {
+  if (!(await ensureTables())) return "";
+  const db = await getDb();
+  const rows = await db.select<{ body: string }[]>(
+    "SELECT body FROM pdf_fts WHERE paper_id = ? AND page = ? LIMIT 1",
+    [paperId, page]
+  );
+  return rows[0]?.body ?? "";
+}
+
 export async function indexPaper(paper: Paper): Promise<void> {
   if (!paper.pdf_path || !(await ensureTables())) return;
   const db = await getDb();
