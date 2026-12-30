@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { usePapersStore } from "../../stores/papers";
 import { useUiStore } from "../../stores/ui";
+import { useEscape } from "../../hooks/useEscape";
 import { searchLibrary, ensurePaperIndexed, type SearchHit } from "../../lib/ftsSearch";
 import type { Paper } from "../../types";
 
@@ -28,6 +29,8 @@ export function GlobalSearch() {
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useEscape(open, onClose, true);
 
   const activePaper = papers.find((p) => p.id === activePaperId);
   const scopedToDoc = docOnly && !!activePaper;
@@ -71,9 +74,11 @@ export function GlobalSearch() {
       return;
     }
     setSearching(true);
+    let stale = false; // a slower answer to an older query must not win
     const t = setTimeout(async () => {
       try {
         const hits = await searchLibrary(q, 60, scopedToDoc ? activePaperId ?? undefined : undefined);
+        if (stale) return;
         const byPaper = new Map<string, SearchHit[]>();
         for (const h of hits) {
           if (!byPaper.has(h.paper_id)) byPaper.set(h.paper_id, []);
@@ -88,12 +93,12 @@ export function GlobalSearch() {
         setFtsGroups(groups.slice(0, 12));
       } catch (e) {
         console.warn("[hyji fts] search failed:", e);
-        setFtsGroups([]);
+        if (!stale) setFtsGroups([]);
       } finally {
-        setSearching(false);
+        if (!stale) setSearching(false);
       }
     }, 220);
-    return () => clearTimeout(t);
+    return () => { stale = true; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, open, scopedToDoc]);
 
@@ -120,7 +125,6 @@ export function GlobalSearch() {
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") { e.preventDefault(); onClose(); }
     if (e.key === "ArrowDown") { e.preventDefault(); setCursor((c) => Math.min(c + 1, rows.length - 1)); }
     if (e.key === "ArrowUp") { e.preventDefault(); setCursor((c) => Math.max(c - 1, 0)); }
     if (e.key === "Enter" && rows[cursor]) { e.preventDefault(); activate(rows[cursor]); }

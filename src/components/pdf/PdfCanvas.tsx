@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState, useCallback, forwardRef, useImperativeHandle } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useCallback, forwardRef, useImperativeHandle } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { HighlightLayer, AnnotationMenu, hitTestAnnotations, annotationMenuLabel } from "./HighlightLayer";
 import { MemoPeek } from "./MemoPeek";
 import { openPdfDocument } from "../../lib/pdfSource";
-import { scrollMemory } from "../../lib/scrollMemory";
+import { scrollMemory, type ReadingPosition } from "../../lib/scrollMemory";
 import {
   pdfiumStatus,
   pdfiumOpen,
@@ -63,7 +63,11 @@ interface PdfCanvasProps {
   onPageWidth?: (w: number) => void;
   searchQuery: string;
   searchIndex: number;
-  onSearchResults: (count: number) => void;
+  /** Match count; `start` = the match to begin at for a new query (the first
+   *  one at or after `searchFrom`). */
+  onSearchResults: (count: number, start?: number) => void;
+  /** Page a new search starts from — where the reader is, or just jumped to. */
+  searchFrom: number;
   goToPage: number | null;
   scrollToAnnotation: { page: number; selectedText: string; noteField?: string; rects_json?: string } | null;
   onContextMenu: (info: PdfContextInfo) => void;
@@ -71,8 +75,8 @@ interface PdfCanvasProps {
   onMemoOpen: (annotationId: string, screenX: number, screenY: number) => void;
   onAnnotationDelete: (annotationId: string) => void;
   /** Called when the user clicks an internal PDF link (e.g. [3] reference).
-   *  Passes the scroll position BEFORE navigation so the caller can offer a "Back" button. */
-  onInternalNavigate?: (fromScrollTop: number) => void;
+   *  Passes the reading position BEFORE navigation so the caller can offer a "Back" button. */
+  onInternalNavigate?: (from: ReadingPosition) => void;
 }
 
 interface PageEntry {
@@ -84,8 +88,11 @@ interface PageEntry {
 export interface PdfCanvasHandle {
   getPrintPages: () => Promise<PrintPages>;
   renderAllPages: () => Promise<void>;
-  /** Smooth-scroll the PDF viewer to a specific scrollTop value. */
-  scrollToY: (y: number) => void;
+  /** Smooth-scroll back to a reading position. */
+  scrollToPosition: (pos: ReadingPosition) => void;
+  /** Width a page can take without causing a horizontal scrollbar (CSS px). */
+  availableWidth: () => number;
+  contains: (node: Node) => boolean;
 }
 
 // Largest RGBA payload requested from PDFium in one IPC call. Bigger pages
@@ -446,6 +453,7 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
   searchQuery,
   searchIndex,
   onSearchResults,
+  searchFrom,
   goToPage,
   scrollToAnnotation,
   onContextMenu,
@@ -477,6 +485,15 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
   const pagesRef = useRef<PageEntry[]>([]);
   pagesRef.current = pages;
   const [error, setError] = useState<string | null>(null);
+  // Reading position, kept in document terms so it survives a zoom change.
+  const positionRef = useRef<ReadingPosition | null>(null);
+  // scrollTop set by the position restore: its scroll event is not the user
+  // moving, and re-deriving the position from it would add rounding drift.
+  const restoredTopRef = useRef(-1);
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  const searchFromRef = useRef(searchFrom);
+  searchFromRef.current = searchFrom;
   const renderedPages = useRef<Map<number, string>>(new Map()); // pageNum -> render key
   const visiblePagesRef = useRef<Set<number>>(new Set());       // pages currently intersecting the viewport
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());       // outer page wrapper (for observer, scroll, text queries)
@@ -509,6 +526,9 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
   const [annMenu, setAnnMenu] = useState<{ x: number; y: number; annotation: Annotation } | null>(null);
   const searchCache = useRef<Map<number, { query: string; matches: PdfiumSearchMatch[] }>>(new Map());
   const searchGen = useRef(0);
+  const [textTick, setTextTick] = useState(0); // pdf.js: a page's text layer arrived
+  const startedQuery = useRef("");      // query whose first match was already chosen
+  const scrollToMatch = useRef(false);  // the active match still has to be scrolled to
   // Props read from inside render callbacks go through refs: a changed
   // identity (the parent passes an inline onInternalNavigate; searchQuery
   // changes per keystroke) must not recreate renderPage — that would clear
@@ -634,9 +654,6 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
         }
         ownedDoc = pdfDoc;
 
-        setDoc(pdfDoc);
-        onDocLoaded({ numPages: pdfDoc.numPages, engine: "pdfjs" });
-
         // Page dimensions in parallel — sequential awaits add a worker
         // round-trip per page, noticeable on long documents.
         const pageEntries: PageEntry[] = await Promise.all(
@@ -648,6 +665,10 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
           )
         );
         if (!cancelled) {
+          setDoc(pdfDoc);
+          // Together with the pages: a "go to page" waiting for the page
+          // count needs the page elements to exist.
+          onDocLoaded({ numPages: pdfDoc.numPages, engine: "pdfjs" });
           setPages(pageEntries);
           if (pageEntries[0]) onPageWidth?.(pageEntries[0].width);
         }
@@ -663,6 +684,64 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
       if (ownedPdfium) pdfiumClose(ownedPdfium.id);
     };
   }, [filePath, renderEngine, onDocLoaded]);
+
+  // ── Reading position ──
+  const pageTop = useCallback((page: number): number | null => {
+    const root = containerRef.current;
+    const el = pageRefs.current.get(page);
+    if (!root || !el) return null;
+    return root.scrollTop + el.getBoundingClientRect().top - root.getBoundingClientRect().top;
+  }, []);
+
+  const readPosition = useCallback((): ReadingPosition | null => {
+    const root = containerRef.current;
+    const n = pagesRef.current.length;
+    if (!root || n === 0) return null;
+    // Last page whose top is at or above the viewport top (binary search:
+    // this runs on every scroll event, on documents of any length).
+    let lo = 1;
+    let hi = n;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if ((pageTop(mid) ?? Infinity) <= root.scrollTop + 1) lo = mid;
+      else hi = mid - 1;
+    }
+    return { page: lo, y: (root.scrollTop - (pageTop(lo) ?? 0)) / scaleRef.current };
+  }, [pageTop]);
+
+  const scrollTopOf = useCallback((pos: ReadingPosition): number | null => {
+    const top = pageTop(pos.page);
+    return top == null ? null : Math.max(0, top + pos.y * scaleRef.current);
+  }, [pageTop]);
+
+  // Restore the position when the document (re)loads — e.g. back on its tab —
+  // and hold it when the zoom changes. Before paint, so nothing jumps.
+  useLayoutEffect(() => {
+    const root = containerRef.current;
+    if (!root || pages.length === 0) return;
+    if (loadedFileRef.current !== filePath) {
+      loadedFileRef.current = filePath;
+      positionRef.current = scrollMemory.get(filePath) ?? null;
+    }
+    // A page wider than the window opens on its middle, not its left edge.
+    root.scrollLeft = (root.scrollWidth - root.clientWidth) / 2;
+    const top = positionRef.current && scrollTopOf(positionRef.current);
+    if (top == null) return;
+    root.scrollTop = top;
+    restoredTopRef.current = root.scrollTop;
+  }, [pages, scale, filePath, scrollTopOf]);
+
+  // The page being read: the one at the top, until most of it has gone by.
+  // (Visibility ratios don't work — zoomed in, no page is ever 30 % visible.)
+  const reportPage = useCallback(() => {
+    const root = containerRef.current;
+    const pos = readPosition();
+    if (!root || !pos) return;
+    const height = pagesRef.current[pos.page - 1].height * scaleRef.current;
+    const left = height - pos.y * scaleRef.current;
+    const passed = left < 0.4 * Math.min(height, root.clientHeight);
+    onPageChange(Math.min(pagesRef.current.length, pos.page + (passed ? 1 : 0)));
+  }, [readPosition, onPageChange]);
 
   // ── PDFium per-page data ──
   const getPageText = useCallback((pageNum: number): Promise<PageText> => {
@@ -696,7 +775,8 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
     const scrollContainer = containerRef.current;
     const pageEl = pageRefs.current.get(targetPage);
     if (!scrollContainer || !pageEl) return;
-    onInternalNavigateRef.current?.(scrollContainer.scrollTop);
+    const from = readPosition();
+    if (from) onInternalNavigateRef.current?.(from);
     if (destY == null || !Number.isFinite(destY)) {
       pageEl.scrollIntoView({ behavior: "smooth" });
       return;
@@ -720,7 +800,7 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
     `;
     pageEl.appendChild(flash);
     setTimeout(() => flash.remove(), 3500);
-  }, [scale]);
+  }, [scale, readPosition]);
 
   // Resolve what a page link points at: the label under the link on its own
   // page (e.g. "47") helps the Rust side pick the right bibliography line.
@@ -811,12 +891,10 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
   }, [scale, navigateInternal, resolveCite, hideCite]);
 
   // ── In-document search (PDFium engine) ──
-  // Matches come from pdfium_search per rendered page (cached per page +
-  // query); each match becomes one highlight div per line (union of its char
-  // boxes) in a `.searchLayer` over the page. Count/index run over rendered
-  // pages in page order, like the pdf.js span scan did. Re-run after every
-  // page render (the container is cleared) — layers are rebuilt from the
-  // cache without another IPC call.
+  // Matches come from pdfium_search for every page (cached per page + query);
+  // on drawn pages each match becomes one highlight div per line in a
+  // `.searchLayer`. Re-run after every page render (the container is cleared)
+  // — layers are rebuilt from the cache without another IPC call.
   const runPdfiumSearch = useCallback(async (scrollActive: boolean) => {
     const pdfium = pdfiumDoc;
     const root = containerRef.current;
@@ -824,16 +902,17 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
     const gen = ++searchGen.current;
     const query = searchQuery;
     if (!query) {
+      startedQuery.current = "";
+      scrollToMatch.current = false;
       root.querySelectorAll(".searchLayer").forEach((el) => el.remove());
       onSearchResults(0);
       return;
     }
-    const renderedNums = [...renderedPages.current.keys()]
-      .filter((n) => renderRefs.current.get(n)?.querySelector(".textLayer"))
-      .sort((a, b) => a - b);
-
-    const hits: Array<{ page: number; rects: PdfRect[] }> = [];
-    for (const n of renderedNums) {
+    if (scrollActive) scrollToMatch.current = true;
+    // The whole document, not just the pages drawn so far: ▲▼ and the count
+    // would otherwise depend on how far the reader has scrolled.
+    const hits: Array<{ page: number; match: PdfiumSearchMatch }> = [];
+    for (let n = 1; n <= pagesRef.current.length; n++) {
       let cached = searchCache.current.get(n);
       if (!cached || cached.query !== query) {
         const matches = await pdfiumSearch(pdfium.id, n - 1, query, false).catch(() => [] as PdfiumSearchMatch[]);
@@ -841,45 +920,50 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
         cached = { query, matches };
         searchCache.current.set(n, cached);
       }
-      if (cached.matches.length === 0) continue;
-      let pt: PageText;
-      try {
-        pt = await getPageText(n);
-      } catch {
-        continue;
-      }
-      if (gen !== searchGen.current) return;
-      for (const m of cached.matches) {
-        const rects = charRangeRects(pt, m.start, m.end, n);
-        // Matches made only of hidden chars (off-page / ActualText) don't count.
-        if (rects.length > 0) hits.push({ page: n, rects });
-      }
+      for (const match of cached.matches) hits.push({ page: n, match });
     }
-    onSearchResults(hits.length);
 
-    const layers = new Map<number, HTMLDivElement>();
-    for (const n of renderedNums) {
+    let activeIndex = searchIndex;
+    if (startedQuery.current !== query) {
+      startedQuery.current = query;
+      activeIndex = Math.max(0, hits.findIndex((h) => h.page >= searchFromRef.current));
+      onSearchResults(hits.length, activeIndex);
+    } else {
+      onSearchResults(hits.length);
+    }
+    const layers = new Map<number, { layer: HTMLDivElement; pt: PageText }>();
+    for (const n of renderedPages.current.keys()) {
       const c = renderRefs.current.get(n);
-      if (!c) continue;
+      if (!c?.querySelector(".textLayer")) continue;
+      const pt = await getPageText(n).catch(() => null);
+      if (gen !== searchGen.current) return;
+      if (!pt) continue;
       c.querySelectorAll(".searchLayer").forEach((el) => el.remove());
       const layer = document.createElement("div");
       layer.className = "searchLayer";
       layer.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:2;overflow:hidden;";
       c.appendChild(layer);
-      layers.set(n, layer);
+      layers.set(n, { layer, pt });
     }
     hits.forEach((h, i) => {
-      const layer = layers.get(h.page);
-      if (!layer) return;
-      const active = i === searchIndex;
-      h.rects.forEach((r, k) => {
+      const target = layers.get(h.page);
+      const active = i === activeIndex;
+      const goThere = active && scrollToMatch.current;
+      if (!target) {
+        // Not drawn yet: bring its page in; the re-run after that page has
+        // rendered finds the layer and scrolls to the match itself.
+        if (goThere) pageRefs.current.get(h.page)?.scrollIntoView();
+        return;
+      }
+      if (goThere) scrollToMatch.current = false;
+      charRangeRects(target.pt, h.match.start, h.match.end, h.page).forEach((r, k) => {
         const div = document.createElement("div");
         div.style.cssText = `position:absolute;left:${r.x * scale}px;top:${r.y * scale}px;width:${r.w * scale}px;height:${r.h * scale}px;border-radius:2px;`
           + (active
             ? "background:rgba(255,107,53,0.5);outline:2px solid #ff6b35;z-index:10;"
             : "background:rgba(255,209,102,0.4);");
-        layer.appendChild(div);
-        if (active && scrollActive && k === 0) div.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.layer.appendChild(div);
+        if (goThere && k === 0) div.scrollIntoView({ behavior: "smooth", block: "center" });
       });
     });
   }, [pdfiumDoc, searchQuery, searchIndex, scale, onSearchResults, getPageText]);
@@ -1027,6 +1111,7 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
       const endOfContent = document.createElement("div");
       endOfContent.className = "endOfContent";
       textLayerDiv.appendChild(endOfContent);
+      if (searchQueryRef.current) setTextTick((n) => n + 1);
 
       // Toggle .selecting class on the textLayer during drag. The matching
       // "remove on mouseup" lives in ONE component-level listener (below in a
@@ -1272,10 +1357,13 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
         await renderPage(p.pageNum);
       }
     },
-    scrollToY: (y: number) => {
-      containerRef.current?.scrollTo({ top: y, behavior: "smooth" });
+    scrollToPosition: (pos) => {
+      const top = scrollTopOf(pos);
+      if (top != null) containerRef.current?.scrollTo({ top, behavior: "smooth" });
     },
-  }), [pages, doc, pdfiumDoc, renderPage, annotations]);
+    availableWidth: () => containerRef.current?.clientWidth ?? 0,
+    contains: (node) => !!containerRef.current?.contains(node),
+  }), [pages, doc, pdfiumDoc, renderPage, annotations, scrollTopOf]);
 
   // Re-render when scale / devicePixelRatio / rendering prefs change — the
   // text layer and highlight overlay are rebuilt inside renderPage (container
@@ -1297,18 +1385,7 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
     }
   }, [scale, dpr, pdfjsDarkening, pdfiumDarkening, renderEngine, pages, renderPage]);
 
-  // Restore the last reading position when this document (re)loads,
-  // e.g. after switching back to its tab. Only after this runs do scroll
-  // events start recording into this file's memory (loadedFileRef).
-  useEffect(() => {
-    if (pages.length === 0 || !containerRef.current) return;
-    const saved = scrollMemory.get(filePath);
-    if (saved != null) containerRef.current.scrollTop = saved;
-    loadedFileRef.current = filePath;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pages]);
-
-  // Intersection observer for lazy rendering + page tracking
+  // Intersection observer for lazy rendering
   useEffect(() => {
     const root = containerRef.current;
     if (!root || pages.length === 0) return;
@@ -1328,9 +1405,6 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
             renderPage(pageNum - 1);
           } else {
             visiblePagesRef.current.delete(pageNum);
-          }
-          if (entry.isIntersecting && entry.intersectionRatio > 0.3) {
-            onPageChange(pageNum);
           }
         }
 
@@ -1356,12 +1430,12 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
           }
         }
       },
-      { root, threshold: [0, 0.3] }
+      { root }
     );
 
     pageRefs.current.forEach((el) => observer.observe(el));
     return () => observer.disconnect();
-  }, [pages, renderPage, onPageChange]);
+  }, [pages, renderPage]);
 
   // On unmount, explicitly release canvas bitmaps — detached canvases can
   // keep their GPU memory alive until a much later GC pass.
@@ -1397,21 +1471,20 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
     const container = containerRef.current;
     if (!pageEl || !container) return;
 
-    // Scroll page into view
-    const containerRect = container.getBoundingClientRect();
-    const pageRect = pageEl.getBoundingClientRect();
-    const targetScrollTop =
-      container.scrollTop +
-      (pageRect.top - containerRect.top) -
-      (containerRect.height - pageRect.height) / 2;
-    container.scrollTo({ top: Math.max(0, targetScrollTop), behavior: "smooth" });
-
-    // Create temporary flash overlay divs from stored rects
-    let rects: { x: number; y: number; w: number; h: number; pageIndex?: number }[] = [];
+    let rects: PdfRect[] = [];
     try {
       rects = JSON.parse(rects_json || "[]");
     } catch { /* ignore */ }
     rects = rects.filter((r) => !r.pageIndex || r.pageIndex === Number(page));
+
+    // Bring the marked text itself to the upper third: centring the page
+    // leaves it off-screen whenever the page is taller than the window.
+    const scale = scaleRef.current;
+    const y = rects.length ? Math.min(...rects.map((r) => r.y)) * scale : 0;
+    container.scrollTo({
+      top: Math.max(0, (pageTop(Number(page)) ?? 0) + y - (rects.length ? container.clientHeight / 3 : 0)),
+      behavior: "smooth",
+    });
 
     if (rects.length === 0) {
       // No rects: fall back to page outline
@@ -1451,17 +1524,23 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
       clearTimeout(t);
       overlays.forEach((div) => div.remove());
     };
-  }, [scrollToAnnotation, scale]);
+  }, [scrollToAnnotation, pageTop]);
 
   // Search highlighting with match count + active match navigation.
   // PDFium engine: pdfium_search + .searchLayer (runPdfiumSearch).
   // pdf.js engine: substring scan over the text-layer spans, highlight on
-  // the span itself (pre-3.2 behavior).
+  // the span itself. Only drawn pages have spans, so it runs again whenever
+  // another page's text arrives (textTick).
+  const activeSpan = useRef<HTMLElement | null>(null);
+  const activeFor = useRef("");
   useEffect(() => {
-    if (pdfiumDoc) {
-      void runPdfiumSearch(true);
-      return;
-    }
+    if (pdfiumDoc) void runPdfiumSearch(true);
+    // runPdfiumSearch already carries searchQuery/searchIndex; listing it
+    // alone would re-run on scale changes too, which renderPage covers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdfiumDoc, searchQuery, searchIndex, onSearchResults]);
+  useEffect(() => {
+    if (pdfiumDoc) return;
     if (!containerRef.current) return;
     const spans = containerRef.current.querySelectorAll(".textLayer span");
     const query = searchQuery.toLowerCase();
@@ -1481,10 +1560,36 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
       }
     });
 
-    onSearchResults(matches.length);
+    const pageOf = (el: HTMLElement) =>
+      pagesRef.current.findIndex((_, i) => pageRefs.current.get(i + 1)?.contains(el)) + 1;
+    const wanted = `${query}\n${searchIndex}`;
+    let active = searchIndex;
+    let scroll = false;
+    if (!query) {
+      startedQuery.current = "";
+      activeSpan.current = null;
+    } else if (startedQuery.current !== query) {
+      // New query: start at the first match from the reader's page on. That
+      // page may not be drawn yet — then wait for it rather than jump back.
+      active = matches.findIndex((el) => pageOf(el) >= searchFromRef.current);
+      if (active >= 0) {
+        startedQuery.current = query;
+        scroll = true;
+      }
+    } else if (activeFor.current === wanted && activeSpan.current?.isConnected) {
+      // Pages drawn since then may have added matches before the active one.
+      active = matches.indexOf(activeSpan.current);
+    } else {
+      scroll = true;
+    }
+    if (active >= 0) {
+      activeSpan.current = matches[active] ?? null;
+      activeFor.current = `${query}\n${active}`;
+    }
+    onSearchResults(matches.length, active >= 0 ? active : undefined);
 
     matches.forEach((el, i) => {
-      const isActive = i === searchIndex;
+      const isActive = i === active;
       el.style.borderRadius = "2px";
       // Keep text transparent — only show background highlight over the canvas text
       el.style.color = "transparent";
@@ -1492,18 +1597,14 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
         el.style.backgroundColor = "rgba(255, 107, 53, 0.5)";
         el.style.outline = "2px solid #ff6b35";
         el.style.zIndex = "10";
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        if (scroll) el.scrollIntoView({ behavior: "smooth", block: "center" });
       } else {
         el.style.backgroundColor = "rgba(255, 209, 102, 0.4)";
         el.style.outline = "";
         el.style.zIndex = "";
       }
     });
-    // runPdfiumSearch already carries searchQuery/searchIndex; listing it
-    // alone would re-run on scale changes too, which renderPage covers.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pdfiumDoc, searchQuery, searchIndex, onSearchResults]);
-
+  }, [pdfiumDoc, searchQuery, searchIndex, onSearchResults, textTick]);
 
   const hasTextSelection = () => {
     const sel = window.getSelection();
@@ -1607,13 +1708,17 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
   return (
     <div
       ref={containerRef}
-      className={`flex-1 overflow-y-auto bg-[#525659] hyji-pdf-scroll ${pdfDarkMode ? "hyji-pdf-dark" : ""}`}
+      className={`flex-1 min-h-0 overflow-x-auto overflow-y-scroll [overflow-anchor:none] bg-[#525659] hyji-pdf-scroll ${pdfDarkMode ? "hyji-pdf-dark" : ""}`}
       onScroll={(e) => {
         if (citeCard) hideCite();
         if (memoPeek) setMemoPeek(null);
-        if (loadedFileRef.current === filePath) {
-          scrollMemory.set(filePath, e.currentTarget.scrollTop);
+        if (loadedFileRef.current !== filePath) return;
+        if (Math.abs(e.currentTarget.scrollTop - restoredTopRef.current) > 1) {
+          restoredTopRef.current = -1;
+          positionRef.current = readPosition();
+          if (positionRef.current) scrollMemory.set(filePath, positionRef.current);
         }
+        reportPage();
       }}
       onMouseUp={(e) => {
         // Show context menu automatically after drag-select.
@@ -1646,7 +1751,7 @@ export const PdfCanvas = forwardRef<PdfCanvasHandle, PdfCanvasProps>(function Pd
             onClose={() => setAnnMenu(null)}
           />
         )}
-        <div className="flex flex-col items-center gap-3 py-4 hyji-pdf-pages">
+        <div className="flex flex-col items-center gap-3 py-4 w-fit min-w-full hyji-pdf-pages">
           {pages.length === 0 && (
             <div className="flex items-center justify-center py-24">
               <div className="text-body text-white/50 animate-pulse select-none">

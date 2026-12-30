@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useEscape } from "../../hooks/useEscape";
 import type { Annotation } from "../../types";
 
 interface HighlightLayerProps {
@@ -261,6 +262,7 @@ export function AnnotationMenu({
   /** Memos: "Edit memo" row above the delete row. */
   onEdit?: () => void;
 }) {
+  useEscape(true, onClose);
   return (
     <>
       {/* Transparent full-screen backdrop to catch outside clicks */}

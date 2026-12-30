@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { Paper } from "../types";
 import { getDb } from "../lib/db";
 import { markDbDirty } from "../lib/backup";
+import { enqueueWrite, newId } from "../lib/writeQueue";
 
 interface PapersState {
   papers: Paper[];
@@ -13,7 +14,6 @@ interface PapersState {
   /** Bulk variants: one statement + one refetch for a multi-selection. */
   deletePapers: (ids: string[]) => Promise<void>;
   movePapers: (ids: string[], projectId: string | null) => Promise<void>;
-  reorderPapers: (orderedIds: string[]) => Promise<void>;
   /** Move papers into a folder (null = Unassigned) and place them, in their
    *  current relative order, before `beforeId` — or last when it is null.
    *  Rewrites that folder's manual order (sort "Order"). */
@@ -22,6 +22,11 @@ interface PapersState {
 
 const placeholders = (n: number) => Array.from({ length: n }, () => "?").join(", ");
 
+// Edits applied to the store but not yet written, merged per paper, so fast
+// typing costs one UPDATE per round trip instead of one per key.
+const unsaved = new Map<string, Partial<Paper>>();
+let editCount = 0;
+
 export const usePapersStore = create<PapersState>((set, get) => ({
   papers: [],
   loading: false,
@@ -29,53 +34,71 @@ export const usePapersStore = create<PapersState>((set, get) => ({
   fetchPapers: async () => {
     set({ loading: true });
     const db = await getDb();
-    const rows = await db.select<Paper[]>(
-      "SELECT * FROM papers ORDER BY sort_order ASC, created_at DESC"
-    );
-    set({ papers: rows, loading: false });
+    // Read after pending writes, and again if the user typed meanwhile — a
+    // stale snapshot would put old text back into the field being edited.
+    for (;;) {
+      const before = editCount;
+      const rows = await enqueueWrite(() =>
+        db.select<Paper[]>("SELECT * FROM papers ORDER BY sort_order ASC, created_at DESC")
+      );
+      if (before !== editCount) continue;
+      set({ papers: rows, loading: false });
+      return;
+    }
   },
 
   createPaper: async (title, projectId = null, pdfPath = "", pdfStorage = "link") => {
     const db = await getDb();
-    const maxRows = await db.select<[{ m: number | null }]>(
-      "SELECT MAX(sort_order) as m FROM papers"
+    const id = newId();
+    await enqueueWrite(() =>
+      db.execute(
+        `INSERT INTO papers (id, title, project_id, sort_order, pdf_path, pdf_storage)
+         VALUES (?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM papers), ?, ?)`,
+        [id, title, projectId, pdfPath, pdfStorage]
+      )
     );
-    const nextOrder = (maxRows[0]?.m ?? -1) + 1;
-    await db.execute(
-      "INSERT INTO papers (title, project_id, sort_order, pdf_path, pdf_storage) VALUES (?, ?, ?, ?, ?)",
-      [title, projectId, nextOrder, pdfPath, pdfStorage]
-    );
-    const rows = await db.select<Paper[]>(
-      "SELECT * FROM papers ORDER BY created_at DESC LIMIT 1"
-    );
-    const paper = rows[0];
     await get().fetchPapers();
     markDbDirty();
+    const paper = get().papers.find((p) => p.id === id);
+    if (!paper) throw new Error("The paper could not be created.");
     return paper;
   },
 
+  // The store changes synchronously (inputs are controlled by it: an async
+  // round trip per key drops characters, moves the caret and breaks IME
+  // composition); the DB write follows in order.
   updatePaper: async (id, fields) => {
-    const db = await getDb();
-    const setClauses: string[] = [];
-    const values: unknown[] = [];
-
-    for (const [key, value] of Object.entries(fields)) {
-      if (key === "id" || key === "created_at") continue;
-      setClauses.push(`${key} = ?`);
-      values.push(value);
+    const changes = Object.fromEntries(
+      Object.entries(fields).filter(([key]) => key !== "id" && key !== "created_at")
+    ) as Partial<Paper>;
+    // first_author feeds sorting, cite keys and the dashboard: keep it in step
+    // when only the author list was edited.
+    if (changes.authors !== undefined && changes.first_author === undefined) {
+      changes.first_author = changes.authors.split(/\s+and\s+|[,;]/)[0].trim();
     }
+    if (Object.keys(changes).length === 0) return;
 
-    if (setClauses.length === 0) return;
+    editCount++;
+    set((s) => ({ papers: s.papers.map((p) => (p.id === id ? { ...p, ...changes } : p)) }));
+    unsaved.set(id, { ...unsaved.get(id), ...changes });
 
-    setClauses.push("updated_at = datetime('now')");
-    values.push(id);
-
-    await db.execute(
-      `UPDATE papers SET ${setClauses.join(", ")} WHERE id = ?`,
-      values
-    );
-    await get().fetchPapers();
-    markDbDirty();
+    try {
+      await enqueueWrite(async () => {
+        const batch = unsaved.get(id);
+        if (!batch) return; // written together with an earlier edit
+        unsaved.delete(id);
+        const db = await getDb();
+        const keys = Object.keys(batch);
+        await db.execute(
+          `UPDATE papers SET ${keys.map((k) => `${k} = ?`).join(", ")}, updated_at = datetime('now') WHERE id = ?`,
+          [...Object.values(batch), id]
+        );
+      });
+      markDbDirty();
+    } catch (e) {
+      await get().fetchPapers().catch(() => undefined); // show what is really stored
+      throw e;
+    }
   },
 
   deletePaper: (id) => get().deletePapers([id]),
@@ -83,7 +106,7 @@ export const usePapersStore = create<PapersState>((set, get) => ({
   deletePapers: async (ids) => {
     if (ids.length === 0) return;
     const db = await getDb();
-    await db.execute(`DELETE FROM papers WHERE id IN (${placeholders(ids.length)})`, ids);
+    await enqueueWrite(() => db.execute(`DELETE FROM papers WHERE id IN (${placeholders(ids.length)})`, ids));
     // Full-text index rows aren't covered by FK cascades (virtual table)
     const { deletePaperIndex } = await import("../lib/ftsSearch");
     for (const id of ids) await deletePaperIndex(id).catch(() => undefined);
@@ -94,10 +117,10 @@ export const usePapersStore = create<PapersState>((set, get) => ({
   movePapers: async (ids, projectId) => {
     if (ids.length === 0) return;
     const db = await getDb();
-    await db.execute(
+    await enqueueWrite(() => db.execute(
       `UPDATE papers SET project_id = ?, updated_at = datetime('now') WHERE id IN (${placeholders(ids.length)})`,
       [projectId, ...ids]
-    );
+    ));
     await get().fetchPapers();
     markDbDirty();
   },
@@ -115,27 +138,15 @@ export const usePapersStore = create<PapersState>((set, get) => ({
     if (at < 0) at = order.length;
     order.splice(at, 0, ...moved);
     const db = await getDb();
-    await db.execute(
+    await enqueueWrite(() => db.execute(
       `UPDATE papers SET project_id = ?, updated_at = datetime('now') WHERE id IN (${placeholders(moved.length)})`,
       [projectId, ...moved]
-    );
-    await db.execute(
+    ));
+    await enqueueWrite(() => db.execute(
       `UPDATE papers SET sort_order = CASE id ${order.map(() => "WHEN ? THEN ?").join(" ")} END
        WHERE id IN (${placeholders(order.length)})`,
       [...order.flatMap((id, i) => [id, i]), ...order]
-    );
-    await get().fetchPapers();
-    markDbDirty();
-  },
-
-  reorderPapers: async (orderedIds) => {
-    const db = await getDb();
-    for (let i = 0; i < orderedIds.length; i++) {
-      await db.execute("UPDATE papers SET sort_order = ? WHERE id = ?", [
-        i,
-        orderedIds[i],
-      ]);
-    }
+    ));
     await get().fetchPapers();
     markDbDirty();
   },

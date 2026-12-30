@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
 
 use backup::{
-    get_backup_config, get_backup_status, mark_db_dirty, set_backup_config,
+    backup_database_to, get_backup_config, get_backup_status, inspect_backup, mark_db_dirty, restore_database, set_backup_config,
     spawn_backup_loop, trigger_manual_backup, BackupState,
 };
 
@@ -127,6 +127,9 @@ pub fn run() {
             get_backup_status,
             mark_db_dirty,
             trigger_manual_backup,
+            backup_database_to,
+            inspect_backup,
+            restore_database,
         ])
         .setup(|app| {
             // Auto-backup state — load config from app data dir
@@ -200,8 +203,9 @@ pub fn run() {
             app.manage(MenuChecks(checks));
 
             let edit_menu = SubmenuBuilder::new(app, "Edit")
-                .undo()
-                .redo()
+                // Own items: the predefined ones do nothing on Windows.
+                .text("undo-edit", "Undo\tCtrl+Z")
+                .text("redo-edit", "Redo\tCtrl+Shift+Z")
                 .separator()
                 .text("find-pdf", "Find in PDF\tCtrl+F")
                 .text("find-paper", "Find Paper\tCtrl+Shift+F")

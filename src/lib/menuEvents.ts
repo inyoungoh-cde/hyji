@@ -11,3 +11,8 @@ export function onMenuEvent(id: string, fn: Listener): () => void {
 export function emitMenuEvent(id: string) {
   listeners.get(id)?.forEach((fn) => fn());
 }
+
+/** Is a component mounted that acts on this event? */
+export function hasMenuListener(id: string): boolean {
+  return (listeners.get(id)?.size ?? 0) > 0;
+}

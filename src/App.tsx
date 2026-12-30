@@ -18,7 +18,13 @@ import { useProjectsStore } from "./stores/projects";
 import { useKeywordsStore } from "./stores/keywords";
 import { useNetworkStore } from "./stores/network";
 import { useUpdaterStore } from "./stores/updater";
-import { emitMenuEvent, onMenuEvent } from "./lib/menuEvents";
+import { emitMenuEvent, hasMenuListener, onMenuEvent } from "./lib/menuEvents";
+import { isBrowserKey, shortcutAction } from "./lib/shortcuts";
+import { isModalOpen } from "./hooks/useEscape";
+import { useLibraryStore } from "./stores/library";
+import { ExportDialog } from "./components/shared/ExportDialog";
+import { KeywordGraphFullscreen } from "./components/sidebar/KeywordGraphFullscreen";
+import { EDITOR_HISTORY_EVENT } from "./components/tracker/BulletEditor";
 import { importOrOpenPdf } from "./lib/openPdf";
 import { syncFileLocations } from "./lib/relocate";
 import { useFileStatusStore } from "./stores/fileStatus";
@@ -32,6 +38,49 @@ const TRACKER_MAX = 480;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/** Edit → Undo / Redo for whatever text field has the focus. */
+function editHistory(dir: "undo" | "redo") {
+  const el = document.activeElement;
+  // The note editors keep their own history; other fields use the browser's.
+  if (el?.classList.contains("hyji-bullets")) el.dispatchEvent(new CustomEvent(EDITOR_HISTORY_EVENT, { detail: dir }));
+  else document.execCommand(dir);
+}
+
+async function exportSelected() {
+  const { selectedIds } = useLibraryStore.getState();
+  const exporting = usePapersStore.getState().papers.filter((p) => selectedIds.has(p.id));
+  if (exporting.length > 0) {
+    useLibraryStore.setState({ exporting });
+    return;
+  }
+  const { message } = await import("@tauri-apps/plugin-dialog");
+  await message(
+    "No papers selected. Ctrl+click / Shift+click papers in the sidebar, or turn on Selection Mode (Ctrl+Shift+S) and check the papers you want to export.",
+    { title: "Export Selected", kind: "info" }
+  );
+}
+
+/** Run a menu item or its shortcut. Items that act inside a panel open that
+ *  panel first; with the panel closed they turn the thing on, never off. */
+function runAction(id: string) {
+  const ui = useUiStore.getState();
+  if (id === "expand-metadata") {
+    if (!ui.activePaperId) return;
+    ui.setMetaOpen(ui.trackerVisible ? !ui.metaOpen : true);
+    if (!ui.trackerVisible) ui.toggleTracker();
+  } else if (id === "selection-mode") {
+    const lib = useLibraryStore.getState();
+    lib.setSelectMode(ui.sidebarVisible ? !lib.selectMode : true);
+    if (!ui.sidebarVisible) ui.toggleSidebar();
+  } else if (id === "new-project" && !hasMenuListener(id)) {
+    ui.toggleSidebar();
+    // Give React a beat to mount the sidebar and register its handler
+    setTimeout(() => emitMenuEvent(id), 120);
+  } else {
+    emitMenuEvent(id);
+  }
 }
 
 export default function App() {
@@ -51,6 +100,9 @@ export default function App() {
     textSize,
     setTextSize,
   } = useUiStore();
+
+  const exporting = useLibraryStore((s) => s.exporting);
+  const graphFullscreen = useLibraryStore((s) => s.graphFullscreen);
 
   // Apply text size class to <html> element
   useEffect(() => {
@@ -89,8 +141,11 @@ export default function App() {
   // sidebar or the graph section is hidden.
   const papers = usePapersStore((s) => s.papers);
   const paperIdKey = papers.map((p) => p.id).join(",");
+  // A PDF attached to an existing paper has to be indexed as well.
+  const pdfKey = papers.map((p) => `${p.id}:${p.pdf_path}`).join("\n");
   useEffect(() => {
     const { fetchKeywords, autoExtractForPapers } = useKeywordsStore.getState();
+    useLibraryStore.getState().pruneSelection(new Set(papers.map((p) => p.id)));
     if (papers.length === 0) {
       fetchKeywords().catch(console.error);
       return;
@@ -114,7 +169,7 @@ export default function App() {
     }, 4000);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paperIdKey]);
+  }, [pdfKey]);
 
   // Menu events: toggle panels + modals + text size
   useEffect(() => {
@@ -122,6 +177,14 @@ export default function App() {
       onMenuEvent("toggle-sidebar", toggleSidebar),
       onMenuEvent("toggle-tracker", toggleTracker),
       onMenuEvent("reset-layout", () => useUiStore.getState().resetPanelSizes()),
+      onMenuEvent("undo-edit", () => editHistory("undo")),
+      onMenuEvent("redo-edit", () => editHistory("redo")),
+      onMenuEvent("export-selected", exportSelected),
+      onMenuEvent("export-all", () => {
+        const all = usePapersStore.getState().papers;
+        if (all.length > 0) useLibraryStore.setState({ exporting: all });
+      }),
+      onMenuEvent("keyword-graph", () => useLibraryStore.setState({ graphFullscreen: true })),
       onMenuEvent("about", () => setAboutOpen(true)),
       onMenuEvent("check-updates", () => { useUpdaterStore.getState().runCheck(); }),
       onMenuEvent("shortcuts", () => setShortcutsOpen(true)),
@@ -157,17 +220,25 @@ export default function App() {
     }
   }, [citeFields]);
 
-  // Global keyboard shortcuts
+  // File > Export Selected... is grayed out while nothing is selected.
+  const hasSelection = useLibraryStore((s) => s.selectedIds.size > 0);
+  useEffect(() => {
+    invoke("set_export_selected_enabled", { enabled: hasSelection }).catch(() => undefined);
+  }, [hasSelection]);
+
+  // Keyboard shortcuts — the one place that maps keys to actions.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key === "/") {
+      if (isBrowserKey(e) && !import.meta.env.DEV) {
         e.preventDefault();
-        setShortcutsOpen(true);
+        return;
       }
-      if (e.ctrlKey && e.shiftKey && (e.key === "F" || e.key === "f")) {
-        e.preventDefault();
-        useUiStore.getState().openSearchOverlay("library");
-      }
+      const action = shortcutAction(e);
+      if (!action) return;
+      e.preventDefault();
+      if (e.repeat && !action.startsWith("zoom-")) return;
+      if (isModalOpen()) return; // act on the dialog in front, not on what's behind it
+      runAction(action);
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
@@ -178,37 +249,10 @@ export default function App() {
   // if cleanup runs before the Promise resolves, unlisten is still null
   // and the first Tauri listener leaks — resulting in every event firing twice.
   useEffect(() => {
-    // Handlers for these menu items live inside a panel component; if that
-    // panel is hidden the handler is unmounted and the click would silently
-    // no-op. Show the required panel first, then re-emit after it mounts.
-    const PANEL_REQUIRED: Record<string, "sidebar" | "tracker"> = {
-      "new-project": "sidebar",
-      "selection-mode": "sidebar",
-      "export-selected": "sidebar",
-      "export-all": "sidebar",
-      "keyword-graph": "sidebar",
-      "expand-metadata": "tracker",
-    };
-    const dispatchMenuEvent = (id: string) => {
-      const panel = PANEL_REQUIRED[id];
-      const ui = useUiStore.getState();
-      const hidden =
-        panel === "sidebar" ? !ui.sidebarVisible :
-        panel === "tracker" ? !ui.trackerVisible : false;
-      if (panel && hidden) {
-        if (panel === "sidebar") ui.toggleSidebar();
-        else ui.toggleTracker();
-        // Give React a beat to mount the panel and register its handler
-        setTimeout(() => emitMenuEvent(id), 120);
-        return;
-      }
-      emitMenuEvent(id);
-    };
-
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     listen<string>("menu-event", (event) => {
-      dispatchMenuEvent(event.payload);
+      runAction(event.payload);
     }).then((fn) => {
       if (cancelled) fn(); // already unmounted — unregister immediately
       else unlisten = fn;
@@ -319,6 +363,8 @@ export default function App() {
       {shortcutsOpen && <KeyboardShortcutsModal onClose={() => setShortcutsOpen(false)} />}
       <PreferencesDialog open={preferencesOpen} onClose={() => setPreferencesOpen(false)} />
       <GlobalSearch />
+      {exporting && <ExportDialog papers={exporting} onClose={() => useLibraryStore.setState({ exporting: null })} />}
+      {graphFullscreen && <KeywordGraphFullscreen onClose={() => useLibraryStore.setState({ graphFullscreen: false })} />}
       <UpdateDialog />
       <MissingPdfsDialog />
       <FileNotice />

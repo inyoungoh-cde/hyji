@@ -1,4 +1,4 @@
-import { PDFDocument, PDFName, PDFArray, PDFHexString, type PDFPage } from "pdf-lib";
+import { PDFDocument, PDFName, PDFArray, PDFDict, PDFHexString, PDFNumber, PDFString, type PDFPage } from "pdf-lib";
 import type { Annotation } from "../types";
 
 interface StoredRect {
@@ -76,6 +76,19 @@ function viewportToUserSpace(page: PDFPage): (vx: number, vy: number) => [number
     const dy = vy - f;
     return [(rD * dx - rC * dy) / det, (-rB * dx + rA * dy) / det];
   };
+}
+
+/** One HYJI wrote before, of the same kind in the same place. */
+function isSameAnnotation(a: PDFDict, subtype: string, rect: number[]): boolean {
+  const author = a.lookup(PDFName.of("T"));
+  if (!(author instanceof PDFHexString || author instanceof PDFString) || author.decodeText() !== AUTHOR) return false;
+  if (a.lookup(PDFName.of("Subtype")) !== PDFName.of(subtype)) return false;
+  const box = a.lookup(PDFName.of("Rect"));
+  if (!(box instanceof PDFArray) || box.size() !== 4) return false;
+  return rect.every((v, i) => {
+    const n = box.lookup(i);
+    return n instanceof PDFNumber && Math.abs(n.asNumber() - v) < 0.5;
+  });
 }
 
 /**
@@ -189,6 +202,11 @@ export async function exportAnnotationsToPdf(
       if (!annots) {
         annots = context.obj([]) as PDFArray;
         page.node.set(PDFName.of("Annots"), annots);
+      }
+      // Saving over an earlier export must not pile up copies.
+      for (let i = annots.size() - 1; i >= 0; i--) {
+        const old = context.lookup(annots.get(i));
+        if (old instanceof PDFDict && isSameAnnotation(old, subtype, rect)) annots.remove(i);
       }
       annots.push(annotRef);
     }

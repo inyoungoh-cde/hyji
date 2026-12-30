@@ -6,7 +6,10 @@ interface ToolbarProps {
   currentPage: number;
   totalPages: number;
   scale: number;
-  onScaleChange: (scale: number) => void;
+  /** The page follows the window width. */
+  fitted: boolean;
+  onZoomStep: (dir: 1 | -1) => void;
+  onZoom: (scale: number) => void;
   onFitWidth: () => void;
   onGoToPage: (page: number) => void;
   searchQuery: string;
@@ -29,13 +32,13 @@ interface ToolbarProps {
   onSave?: () => void;
 }
 
-const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
-
 export function Toolbar({
   currentPage,
   totalPages,
   scale,
-  onScaleChange,
+  fitted,
+  onZoomStep,
+  onZoom,
   onFitWidth,
   onGoToPage,
   searchQuery,
@@ -72,16 +75,6 @@ export function Toolbar({
     setSearchInput(searchQuery);
   }, [searchQuery]);
 
-  const zoomIn = () => {
-    const next = ZOOM_STEPS.find((s) => s > scale);
-    if (next) onScaleChange(next);
-  };
-
-  const zoomOut = () => {
-    const prev = [...ZOOM_STEPS].reverse().find((s) => s < scale);
-    if (prev) onScaleChange(prev);
-  };
-
   const handlePageSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const num = parseInt(pageInput, 10);
@@ -97,6 +90,7 @@ export function Toolbar({
       else onSearchNext();
     }
     if (e.key === "Escape") {
+      e.preventDefault();
       setSearchInput("");
       onSearchChange("");
       onToggleSearch();
@@ -136,13 +130,13 @@ export function Toolbar({
 
       {/* Zoom */}
       <div className="flex items-center gap-1">
-        <button onClick={zoomOut} className="px-1.5 py-0.5 rounded text-body text-text-secondary hover:bg-bg-tertiary transition-colors">−</button>
+        <button onClick={() => onZoomStep(-1)} className="px-1.5 py-0.5 rounded text-body text-text-secondary hover:bg-bg-tertiary transition-colors">−</button>
         <span className="text-small text-text-secondary w-[40px] text-center">
           {Math.round(scale * 100)}%
         </span>
-        <button onClick={zoomIn} className="px-1.5 py-0.5 rounded text-body text-text-secondary hover:bg-bg-tertiary transition-colors">+</button>
+        <button onClick={() => onZoomStep(1)} className="px-1.5 py-0.5 rounded text-body text-text-secondary hover:bg-bg-tertiary transition-colors">+</button>
         <button
-          onClick={() => onScaleChange(1)}
+          onClick={() => onZoom(1)}
           className="px-2 py-0.5 rounded text-caption text-text-tertiary hover:bg-bg-tertiary transition-colors"
           title="Original size (100%)"
         >
@@ -150,8 +144,8 @@ export function Toolbar({
         </button>
         <button
           onClick={onFitWidth}
-          className="px-2 py-0.5 rounded text-caption text-text-tertiary hover:bg-bg-tertiary transition-colors"
-          title="Fit to panel width (Ctrl+0)"
+          className={`px-2 py-0.5 rounded text-caption hover:bg-bg-tertiary transition-colors ${fitted ? "text-accent" : "text-text-tertiary"}`}
+          title={fitted ? "Fitted to the window width — stays fitted until you zoom" : "Fit to window width (Ctrl+0)"}
         >
           Fit
         </button>

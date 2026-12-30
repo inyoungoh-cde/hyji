@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { Project } from "../types";
 import { getDb } from "../lib/db";
 import { markDbDirty } from "../lib/backup";
+import { newId } from "../lib/writeQueue";
 
 interface ProjectsState {
   projects: Project[];
@@ -10,7 +11,6 @@ interface ProjectsState {
   createProject: (name: string, parentId?: string | null) => Promise<Project>;
   renameProject: (id: string, name: string) => Promise<void>;
   deleteProject: (id: string) => Promise<void>;
-  reorderProjects: (orderedIds: string[]) => Promise<void>;
   /** Re-parent a folder (null = top level) and put it at `index` among its
    *  new siblings. Refused when the target is the folder or a descendant. */
   moveProject: (id: string, parentId: string | null, index: number) => Promise<void>;
@@ -32,17 +32,19 @@ export const useProjectsStore = create<ProjectsState>((set, get) => ({
 
   createProject: async (name, parentId = null) => {
     const db = await getDb();
+    const id = newId();
+    // Folders nobody reordered all sit at 0 (alphabetical); once an order
+    // exists, a new folder goes last instead of jumping to the top.
     await db.execute(
-      "INSERT INTO projects (name, parent_id) VALUES (?, ?)",
-      [name, parentId]
+      `INSERT INTO projects (id, name, parent_id, sort_order)
+       VALUES (?, ?, ?, (SELECT CASE WHEN COALESCE(MAX(sort_order), 0) > 0 THEN MAX(sort_order) + 1 ELSE 0 END
+                         FROM projects WHERE parent_id IS ?))`,
+      [id, name, parentId, parentId]
     );
-    // Get the last inserted project
-    const rows = await db.select<Project[]>(
-      "SELECT * FROM projects ORDER BY created_at DESC LIMIT 1"
-    );
-    const project = rows[0];
     await get().fetchProjects();
     markDbDirty();
+    const project = get().projects.find((p) => p.id === id);
+    if (!project) throw new Error("The project could not be created.");
     return project;
   },
 
@@ -82,18 +84,6 @@ export const useProjectsStore = create<ProjectsState>((set, get) => ({
     await get().fetchProjects();
     const { usePapersStore } = await import("./papers");
     await usePapersStore.getState().fetchPapers();
-    markDbDirty();
-  },
-
-  reorderProjects: async (orderedIds) => {
-    const db = await getDb();
-    for (let i = 0; i < orderedIds.length; i++) {
-      await db.execute("UPDATE projects SET sort_order = ? WHERE id = ?", [
-        i,
-        orderedIds[i],
-      ]);
-    }
-    await get().fetchProjects();
     markDbDirty();
   },
 

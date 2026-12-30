@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEscape } from "../../hooks/useEscape";
 
 interface Props {
   onClose: () => void;
@@ -32,6 +32,7 @@ const GROUPS: ShortcutGroup[] = [
       { label: "Import PDF", keys: ["Ctrl", "O"] },
       { label: "Smart Paste (BibTeX / arXiv)", keys: ["Ctrl", "N"] },
       { label: "New Project folder", keys: ["Ctrl", "Shift", "N"] },
+      { label: "Selection Mode", keys: ["Ctrl", "Shift", "S"] },
       { label: "Search library (titles + PDF text)", keys: ["Ctrl", "Shift", "F"] },
       { label: "Rename selected item", keys: ["F2"] },
       { label: "Select several papers", keys: ["Ctrl", "Click"] },
@@ -52,7 +53,16 @@ const GROUPS: ShortcutGroup[] = [
       { label: "Zoom in", keys: ["Ctrl", "="] },
       { label: "Zoom out", keys: ["Ctrl", "−"] },
       { label: "Fit width", keys: ["Ctrl", "0"] },
+      { label: "Focus Mode", keys: ["Ctrl", "L"] },
       { label: "Zoom (mouse wheel)", keys: ["Ctrl", "Scroll"] },
+    ],
+  },
+  {
+    title: "Notes",
+    rows: [
+      { label: "New bullet (moves the text after the caret)", keys: ["Enter"] },
+      { label: "New sub-bullet (moves the text after the caret)", keys: ["Shift", "Enter"] },
+      { label: "Join with the bullet above", keys: ["Backspace at start"] },
     ],
   },
   {
@@ -66,7 +76,7 @@ const GROUPS: ShortcutGroup[] = [
     title: "General",
     rows: [
       { label: "Keyboard shortcuts", keys: ["Ctrl", "/"] },
-      { label: "Close modal / cancel", keys: ["Esc"] },
+      { label: "Close what opened last", keys: ["Esc"] },
       { label: "Exit app", keys: ["Alt", "F4"] },
     ],
   },
@@ -98,13 +108,7 @@ function KeyBadge({ k }: { k: string }) {
 }
 
 export function KeyboardShortcutsModal({ onClose }: Props) {
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [onClose]);
+  useEscape(true, onClose, true);
 
   return (
     <div

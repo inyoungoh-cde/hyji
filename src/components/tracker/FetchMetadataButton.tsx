@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useEscape } from "../../hooks/useEscape";
 import { usePapersStore } from "../../stores/papers";
 import { useNetworkStore } from "../../stores/network";
 import { fetchMetadataForPaper, type FetchedMetadata } from "../../lib/metadataFetch";
@@ -21,6 +22,9 @@ export function FetchMetadataButton({ paper }: { paper: Paper }) {
   const [busy, setBusy] = useState(false);
   const [showConsent, setShowConsent] = useState(false);
   const [result, setResult] = useState<{ meta: FetchedMetadata; diffs: FieldDiff[] } | null>(null);
+
+  useEscape(showConsent, () => setShowConsent(false), true);
+  useEscape(!!result, () => setResult(null), true);
 
   const handleFetch = () => {
     if (busy || offlineMode) return;

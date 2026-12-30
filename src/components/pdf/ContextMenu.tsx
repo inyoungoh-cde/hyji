@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useEscape } from "../../hooks/useEscape";
 
 export interface PdfContextMenuState {
   x: number;
@@ -50,13 +51,7 @@ export function ContextMenu({ state, onClose, onHighlight, onAddMemo, onSendTo, 
     return () => document.removeEventListener("mousedown", handler);
   }, [onClose]);
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [onClose]);
+  useEscape(true, onClose);
 
   return (
     <div

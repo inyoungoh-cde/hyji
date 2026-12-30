@@ -41,9 +41,9 @@ export function SmartPaste({ open, onClose, initialText = "" }: SmartPasteProps)
     setStep("preview");
   };
 
-  const applyToPaper = async (paperId: string) => {
+  const applyToPaper = async (paperId: string, existing?: Paper) => {
     if (!parsed) return;
-    const fields: Partial<Paper> = {
+    let fields: Partial<Paper> = {
       title: parsed.title,
       authors: parsed.authors,
       first_author: parsed.firstAuthor,
@@ -59,13 +59,25 @@ export function SmartPaste({ open, onClose, initialText = "" }: SmartPasteProps)
       abstract_text: parsed.abstract,
     };
     if (parsed.link) fields.link = parsed.link;
+    if (existing) {
+      // A paste adds what it knows; it must not blank out the rest.
+      fields = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== "" && v != null));
+      // "article" is also the parser's default for "type not stated"
+      if (!parsed.rawBibtex && parsed.refType === "article") delete fields.ref_type;
+      // A bare arXiv ID only stands in for a title / venue that is missing
+      if (/^arXiv:/.test(parsed.title)) {
+        if (existing.title) delete fields.title;
+        if (existing.venue) delete fields.venue;
+        if (existing.year) delete fields.year;
+      }
+    }
     await updatePaper(paperId, fields);
     setActivePaper(paperId);
     handleClose();
   };
 
   const handleApplyToCurrent = async () => {
-    if (activePaperId) await applyToPaper(activePaperId);
+    if (activePaper) await applyToPaper(activePaper.id, activePaper);
   };
 
   const handleCreateNew = async () => {
@@ -132,7 +144,7 @@ export function SmartPaste({ open, onClose, initialText = "" }: SmartPasteProps)
               label="Year"
               value={parsed?.year?.toString() ?? ""}
               onChange={(v) =>
-                setParsed((p) => p && { ...p, year: v ? parseInt(v, 10) : null })
+                setParsed((p) => p && { ...p, year: parseInt(v, 10) || null })
               }
             />
             <PreviewField

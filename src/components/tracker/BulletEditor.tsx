@@ -1,257 +1,337 @@
-import { useRef, useCallback, useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { NoteLink } from "../../types";
+import {
+  getSelection, insertLines, linksOf, markEmpty, parsePasted, parseValue, readBullets, removeRange,
+  rowsOf, samePos, serialize, setSelection, splitAt, writeBullets,
+  type Bullet, type Edit, type Pos, type Snapshot,
+} from "../../lib/bulletDom";
 
 interface BulletEditorProps {
   value: string;
-  onChange: (value: string) => void;
   placeholder: string;
   noteLinks: NoteLink[];
-  noteField?: string;
-  onLinkClick: (annotationId: string, noteField?: string) => void;
-  onDeleteLink?: (link: NoteLink) => void;
+  onChange: (value: string) => void;
+  /** Links whose bullet moved, merged or disappeared (bullet_index updated). */
+  onLinksChange: (links: NoteLink[]) => void;
+  onLinkClick: (link: NoteLink) => void;
 }
 
-export function BulletEditor({
-  value,
-  onChange,
-  placeholder,
-  noteLinks,
-  noteField,
-  onLinkClick,
-  onDeleteLink,
-}: BulletEditorProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const isComposing = useRef(false);
+/** Menu Edit → Undo / Redo reach the focused editor through this event. */
+export const EDITOR_HISTORY_EVENT = "hyji:editor-history";
 
-  const bullets = value ? value.split("\n") : [];
+const LINK_ZONE = 34; // px at the right edge of a linked bullet: 🔗 then ×
+const DELETE_ZONE = 15;
+const EMPTY: Bullet = { sub: false, text: "", links: [] };
 
-  // Sync div content with value (only when not focused)
+const linkKey = (links: NoteLink[]) => links.map((l) => `${l.id}@${l.bullet_index}`).sort().join();
+
+/**
+ * Bullet list editor. Typing inside one bullet is left to the browser (IME
+ * included); everything that changes the list — Enter, joining bullets, paste,
+ * edits across bullets, undo — is computed on the model in lib/bulletDom.ts.
+ */
+export function BulletEditor(props: BulletEditorProps) {
+  const { value, noteLinks, placeholder } = props;
+  const ref = useRef<HTMLDivElement>(null);
+  const latest = useRef(props);
+  latest.current = props;
+  // What this editor last reported; a prop that differs came from elsewhere.
+  const reported = useRef({ value, links: "" });
+
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el || el === document.activeElement) return;
-    renderBullets(el, bullets, noteLinks, noteField, onLinkClick, onDeleteLink);
-  }, [value, noteLinks, noteField, onLinkClick, onDeleteLink]);
-
-  const handleInput = useCallback(() => {
-    if (isComposing.current) return;
-    const el = containerRef.current;
+    const el = ref.current;
     if (!el) return;
 
-    // If the editor has raw text (no bullet divs), wrap it in a bullet structure.
-    // This happens when the user types into an empty editor for the first time.
-    const hasBulletDivs = el.querySelector("[data-bullet]");
-    if (!hasBulletDivs && el.textContent) {
-      const rawText = el.textContent;
-      const sel = window.getSelection();
-      // Convert to bullet structure
-      el.innerHTML = "";
-      const { div, textSpan } = makeBulletDiv(false);
-      textSpan.textContent = "•\u00A0" + rawText;
-      el.appendChild(div);
-      // Restore cursor to end
-      if (sel) {
-        const range = document.createRange();
-        const textNode = textSpan.firstChild as Text;
-        range.setStart(textNode, textNode.length);
-        range.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(range);
+    const undo: Snapshot[] = [];
+    const redo: Snapshot[] = [];
+    let typingAt = 0; // time of the last keystroke in the current undo step
+    let composing = false;
+    let breakAfterComposition: "main" | "sub" | null = null;
+
+    const report = () => {
+      markEmpty(el);
+      const { value: next, links } = serialize(readBullets(el));
+      const key = linkKey(links);
+      const before = reported.current;
+      reported.current = { value: next, links: key };
+      if (next !== before.value) latest.current.onChange(next);
+      if (key !== before.links) latest.current.onLinksChange(links);
+    };
+
+    const snapshot = (): Snapshot => {
+      const at = getSelection(el) ?? { start: { row: 0, offset: 0 }, end: { row: 0, offset: 0 } };
+      return { bullets: readBullets(el), ...at };
+    };
+    const remember = (typing = false) => {
+      const now = Date.now();
+      if (!typing || now - typingAt > 800) {
+        undo.push(snapshot());
+        if (undo.length > 200) undo.shift();
       }
-    }
+      typingAt = typing ? now : 0;
+      redo.length = 0;
+    };
+    const travel = (from: Snapshot[], to: Snapshot[]) => {
+      const s = from.pop();
+      if (!s) return;
+      to.push(snapshot());
+      typingAt = 0;
+      writeBullets(el, s.bullets);
+      setSelection(el, s.start, s.end);
+      report();
+    };
+    const history = (dir: "undo" | "redo") => (dir === "undo" ? travel(undo, redo) : travel(redo, undo));
 
-    const lines = extractLines(el);
-    onChange(lines.join("\n"));
-  }, [onChange]);
+    const apply = (edit: Edit) => {
+      writeBullets(el, edit.bullets.length ? edit.bullets : [EMPTY]);
+      setSelection(el, edit.caret);
+      report();
+    };
+    /** Drop the selected text, then edit at the caret that is left. */
+    const editAtCaret = (fn: (bullets: Bullet[], at: Pos) => Edit) => {
+      const sel = getSelection(el);
+      if (!sel) return;
+      remember();
+      const cleared = removeRange(readBullets(el), sel.start, sel.end);
+      apply(fn(cleared.bullets, cleared.caret));
+    };
+    const breakLine = (kind: "main" | "sub") => editAtCaret((b, at) => splitAt(b, at, kind === "sub"));
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLDivElement>) => {
-      const el = containerRef.current;
-      if (!el) return;
-      const sel = window.getSelection();
-      if (!sel || !sel.rangeCount) return;
-
-      if (e.key === "Enter") {
+    const onBeforeInput = (e: InputEvent) => {
+      const type = e.inputType;
+      if (type === "historyUndo" || type === "historyRedo") {
         e.preventDefault();
-        const isSub = e.shiftKey;
-        const { div: newBullet, textSpan } = makeBulletDiv(isSub);
-
-        const anchorDiv =
-          sel.anchorNode?.parentElement?.closest("[data-bullet]") ??
-          sel.anchorNode;
-        if (anchorDiv && anchorDiv.parentNode === el) {
-          anchorDiv.parentNode.insertBefore(newBullet, anchorDiv.nextSibling);
-        } else {
-          el.appendChild(newBullet);
-        }
-
-        // Place cursor after the "• " / "◦ " prefix
-        const textNode = textSpan.firstChild as Text;
-        const range = document.createRange();
-        range.setStart(textNode, 2);
-        range.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(range);
-        handleInput();
-
-      } else if (e.key === "Backspace") {
-        const range = sel.getRangeAt(0);
-        if (!range.collapsed || range.startOffset !== 0) return;
-
-        const currentDiv =
-          (sel.anchorNode?.parentElement?.closest("[data-bullet]") as HTMLElement | null) ??
-          (sel.anchorNode instanceof HTMLElement ? sel.anchorNode : null);
-
-        if (!currentDiv || !currentDiv.previousSibling) return;
-        e.preventDefault();
-
-        const prev = currentDiv.previousSibling as HTMLElement;
-
-        // Extract text after the bullet prefix from current div
-        const currentSpan = currentDiv.querySelector("span:first-child") as HTMLElement | null;
-        const rawText = currentSpan?.textContent ?? currentDiv.textContent ?? "";
-        const textToAppend = rawText.replace(/^[•◦][\s\u00A0]?/, "");
-
-        // Append to previous div's text span
-        const prevSpan = prev.querySelector("span:first-child") as HTMLElement | null;
-        if (prevSpan) {
-          prevSpan.textContent = (prevSpan.textContent ?? "") + textToAppend;
-        } else {
-          prev.textContent = (prev.textContent ?? "") + textToAppend;
-        }
-
-        currentDiv.remove();
-
-        // Move cursor to end of prev
-        const newRange = document.createRange();
-        const targetNode = prevSpan?.firstChild ?? prevSpan ?? prev;
-        if (targetNode instanceof Text) {
-          newRange.setStart(targetNode, targetNode.length);
-        } else {
-          newRange.selectNodeContents(targetNode);
-          newRange.collapse(false);
-        }
-        sel.removeAllRanges();
-        sel.addRange(newRange);
-        handleInput();
+        history(type === "historyUndo" ? "undo" : "redo");
+        return;
       }
-    },
-    [handleInput]
-  );
+      if (type.startsWith("format") || type === "insertFromDrop" || type === "deleteByDrag") {
+        e.preventDefault();
+        return;
+      }
+      if (type === "insertParagraph" || type === "insertLineBreak") {
+        e.preventDefault();
+        const kind = type === "insertLineBreak" ? "sub" : "main";
+        // Enter that also ends a Korean syllable: let the syllable land first.
+        if (composing) breakAfterComposition = kind;
+        else breakLine(kind);
+        return;
+      }
+      if (type === "insertFromPaste") {
+        e.preventDefault(); // handled in onPaste
+        return;
+      }
+
+      const sel = getSelection(el);
+      if (!sel) return;
+      const { start, end } = sel;
+      if (start.row !== end.row) {
+        // Left alone, the browser would merge the blocks its own way.
+        if (type.startsWith("delete")) {
+          e.preventDefault();
+          editAtCaret((bullets, caret) => ({ bullets, caret }));
+        } else if (type === "insertText" || type === "insertReplacementText") {
+          e.preventDefault();
+          const text = e.data ?? e.dataTransfer?.getData("text/plain") ?? "";
+          editAtCaret((b, at) => insertLines(b, at, [{ ...EMPTY, text }]));
+        }
+        return;
+      }
+      if (type.startsWith("delete") && samePos(start, end)) {
+        const bullets = readBullets(el);
+        const back = type.endsWith("Backward");
+        if (back && start.offset === 0) {
+          e.preventDefault();
+          if (start.row > 0) {
+            remember();
+            apply(joinWithPrevious(bullets, start.row));
+          } else if (bullets[0]?.sub) {
+            remember();
+            apply({ bullets: [{ ...bullets[0], sub: false }, ...bullets.slice(1)], caret: start });
+          }
+          return;
+        }
+        if (type.endsWith("Forward") && start.offset >= (bullets[start.row]?.text.length ?? 0)) {
+          e.preventDefault();
+          if (start.row < bullets.length - 1) {
+            remember();
+            apply(joinWithPrevious(bullets, start.row + 1));
+          }
+          return;
+        }
+      }
+      if (!composing) remember(true);
+    };
+
+    const onInput = () => {
+      // Emptying the editor can remove the last block; typing needs one.
+      const rows = rowsOf(el);
+      if (rows.length === 0 || rows.some((r) => !r.dataset.bullet) || el.childNodes.length !== rows.length) {
+        if (!composing) {
+          const text = el.textContent ?? "";
+          const caret = getSelection(el)?.start;
+          const bullets = rows.length && rows.every((r) => r.dataset.bullet) ? readBullets(el) : [{ ...EMPTY, text }];
+          writeBullets(el, bullets);
+          setSelection(el, caret ?? { row: 0, offset: text.length });
+        }
+      }
+      if (composing) markEmpty(el);
+      else report();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if (e.ctrlKey && !e.altKey && (key === "z" || key === "y")) {
+        e.preventDefault();
+        if (!composing) history(key === "y" || e.shiftKey ? "redo" : "undo");
+        return;
+      }
+      // 229 = the IME is about to compose. A composition can't be redirected,
+      // so a selection across bullets is removed before it starts.
+      if (e.keyCode === 229 && !composing) {
+        const sel = getSelection(el);
+        if (sel && sel.start.row !== sel.end.row) editAtCaret((bullets, caret) => ({ bullets, caret }));
+      }
+    };
+
+    const onCompositionStart = () => {
+      remember(true);
+      composing = true;
+    };
+    const onCompositionEnd = () => {
+      composing = false;
+      typingAt = Date.now();
+      onInput();
+      if (breakAfterComposition) {
+        const kind = breakAfterComposition;
+        breakAfterComposition = null;
+        breakLine(kind);
+      }
+    };
+
+    const onPaste = (e: ClipboardEvent) => {
+      e.preventDefault();
+      const text = (e.clipboardData?.getData("text/plain") ?? "").replace(/\s+$/, "");
+      if (!text) return;
+      const lines = parsePasted(text).filter((b) => b.text.trim());
+      editAtCaret((b, at) => insertLines(b, at, lines));
+    };
+    const onCopy = (e: ClipboardEvent) => {
+      const sel = getSelection(el);
+      if (!sel || samePos(sel.start, sel.end)) return;
+      e.preventDefault();
+      const text = readBullets(el)
+        .slice(sel.start.row, sel.end.row + 1)
+        .map((b, i, all) => {
+          const to = i === all.length - 1 ? sel.end.offset : b.text.length;
+          const from = i === 0 ? sel.start.offset : 0;
+          return (b.sub && all.length > 1 ? "  " : "") + b.text.slice(from, to);
+        })
+        .join("\r\n");
+      e.clipboardData?.setData("text/plain", text);
+      if (e.type === "cut") editAtCaret((bullets, caret) => ({ bullets, caret }));
+    };
+
+    const zoneAt = (e: MouseEvent): { row: HTMLElement; del: boolean } | null => {
+      const row = (e.target as HTMLElement).closest?.<HTMLElement>("[data-linked]");
+      if (!row || !el.contains(row)) return null;
+      const fromRight = row.getBoundingClientRect().right - e.clientX;
+      return fromRight <= LINK_ZONE ? { row, del: fromRight <= DELETE_ZONE } : null;
+    };
+    const onMouseMove = (e: MouseEvent) => {
+      const zone = zoneAt(e);
+      el.style.cursor = zone ? "pointer" : "";
+      el.title = zone ? (zone.del ? "Remove this linked bullet" : "Go to annotation in PDF") : "";
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      const zone = zoneAt(e);
+      if (!zone) return;
+      e.preventDefault(); // no caret, no focus change
+      if (zone.del) {
+        remember();
+        const bullets = readBullets(el);
+        bullets.splice(rowsOf(el).indexOf(zone.row), 1);
+        writeBullets(el, bullets);
+        report();
+      } else {
+        const [link] = linksOf(zone.row);
+        if (link) latest.current.onLinkClick(link);
+      }
+    };
+
+    const onFocus = () => {
+      if (el.children.length > 0) return;
+      writeBullets(el, [EMPTY]);
+      setSelection(el, { row: 0, offset: 0 });
+    };
+    const onBlur = () => {
+      // Bullets left empty are not stored, so don't keep showing them.
+      const bullets = readBullets(el);
+      if (bullets.some((b) => !b.text.trim())) writeBullets(el, bullets.filter((b) => b.text.trim()));
+    };
+    const onHistory = (e: Event) => history((e as CustomEvent<"undo" | "redo">).detail);
+    const block = (e: Event) => e.preventDefault();
+
+    const listeners: Array<[string, EventListener]> = [
+      ["beforeinput", onBeforeInput as EventListener],
+      ["input", onInput],
+      ["keydown", onKeyDown as EventListener],
+      ["compositionstart", onCompositionStart],
+      ["compositionend", onCompositionEnd],
+      ["paste", onPaste as EventListener],
+      ["copy", onCopy as EventListener],
+      ["cut", onCopy as EventListener],
+      ["mousemove", onMouseMove as EventListener],
+      ["mousedown", onMouseDown as EventListener],
+      ["focus", onFocus],
+      ["blur", onBlur],
+      ["dragstart", block],
+      [EDITOR_HISTORY_EVENT, onHistory],
+    ];
+    for (const [type, fn] of listeners) el.addEventListener(type, fn);
+    return () => { for (const [type, fn] of listeners) el.removeEventListener(type, fn); };
+  }, []);
+
+  // Changes from outside ("Send to…", another paper's data, a restore).
+  const links = linkKey(noteLinks);
+  const drawn = useRef(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (drawn.current && value === reported.current.value && links === reported.current.links) return;
+    drawn.current = true;
+    reported.current = { value, links };
+    const focused = document.activeElement === el;
+    const at = focused ? getSelection(el) : null;
+    writeBullets(el, parseValue(value, noteLinks));
+    if (focused && el.children.length === 0) writeBullets(el, [EMPTY]);
+    if (at) setSelection(el, at.start, at.end);
+    // `links` stands in for noteLinks, whose array is new on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, links]);
 
   return (
-    <div className="relative">
-      <div
-        ref={containerRef}
-        contentEditable
-        suppressContentEditableWarning
-        onInput={handleInput}
-        onKeyDown={handleKeyDown}
-        onCompositionStart={() => { isComposing.current = true; }}
-        onCompositionEnd={() => {
-          isComposing.current = false;
-          handleInput();
-        }}
-        data-placeholder={placeholder}
-        className="min-h-[60px] rounded-[8px] px-3 py-2 outline-none border border-transparent focus:border-accent/20 transition-colors selectable text-body text-text-primary [&:empty]:before:content-[attr(data-placeholder)] [&:empty]:before:text-text-tertiary [&:empty]:before:pointer-events-none"
-        style={{ backgroundColor: "var(--bg-tertiary)" }}
-      />
-    </div>
+    <div
+      ref={ref}
+      contentEditable
+      suppressContentEditableWarning
+      spellCheck={false}
+      data-placeholder={placeholder}
+      className="hyji-bullets min-h-[60px] rounded-[8px] px-3 py-2 outline-none border border-transparent focus:border-accent/20 transition-colors selectable text-body text-text-primary bg-bg-tertiary"
+    />
   );
 }
 
-// --- Helpers ---
-
-function makeBulletDiv(isSub: boolean): { div: HTMLDivElement; textSpan: HTMLSpanElement } {
-  const div = document.createElement("div");
-  div.setAttribute("data-bullet", isSub ? "sub" : "main");
-  div.style.cssText = `
-    display: flex; align-items: baseline; gap: 4px;
-    padding-left: ${isSub ? "32px" : "16px"};
-    min-height: 20px;
-  `;
-  const textSpan = document.createElement("span");
-  textSpan.style.cssText = "flex: 1;";
-  textSpan.textContent = isSub ? "◦\u00A0" : "•\u00A0";
-  div.appendChild(textSpan);
-  return { div, textSpan };
-}
-
-function renderBullets(
-  container: HTMLDivElement,
-  bullets: string[],
-  noteLinks: NoteLink[],
-  noteField: string | undefined,
-  onLinkClick: (annotationId: string, noteField?: string) => void,
-  onDeleteLink?: (link: NoteLink) => void
-) {
-  container.innerHTML = "";
-  if (bullets.length === 0 || (bullets.length === 1 && !bullets[0])) return;
-
-  bullets.forEach((text, i) => {
-    const isSub = text.startsWith("  ");
-    const cleanText = isSub ? text.slice(2) : text;
-
-    // Skip visually empty bullets — keeps UI clean.
-    // Index i still maps correctly to note_link bullet_index.
-    if (!cleanText.trim()) return;
-
-    const { div, textSpan } = makeBulletDiv(isSub);
-    textSpan.textContent = (isSub ? "◦\u00A0" : "•\u00A0") + cleanText;
-
-    const link = noteLinks.find((nl) => nl.bullet_index === i);
-    if (link) {
-      const linkIcon = document.createElement("span");
-      linkIcon.textContent = "🔗";
-      linkIcon.style.cssText = "cursor:pointer; font-size:10px; opacity:0.6; flex-shrink:0;";
-      linkIcon.title = "Go to annotation in PDF";
-      linkIcon.addEventListener("click", (e) => {
-        e.stopPropagation();
-        onLinkClick(link.annotation_id, noteField);
-      });
-      div.appendChild(linkIcon);
-
-      if (onDeleteLink) {
-        const delBtn = document.createElement("span");
-        delBtn.textContent = "×";
-        delBtn.style.cssText =
-          "cursor:pointer; font-size:1.077rem; opacity:0.35; flex-shrink:0; line-height:1; color:var(--status-revisit);";
-        delBtn.title = "Remove this linked bullet";
-        delBtn.addEventListener("mouseenter", () => { delBtn.style.opacity = "0.9"; });
-        delBtn.addEventListener("mouseleave", () => { delBtn.style.opacity = "0.35"; });
-        delBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          // Remove from DOM immediately for instant feedback
-          div.remove();
-          onDeleteLink(link);
-        });
-        div.appendChild(delBtn);
-      }
-    }
-
-    container.appendChild(div);
-  });
-}
-
-function extractLines(container: HTMLDivElement): string[] {
-  const lines: string[] = [];
-  const children = container.childNodes;
-
-  if (children.length === 0) {
-    const text = container.textContent || "";
-    if (text) return text.split("\n").filter(Boolean);
-    return [];
-  }
-
-  children.forEach((node) => {
-    const el = node as HTMLElement;
-    const isSub = el.getAttribute?.("data-bullet") === "sub";
-    // Prefer the first <span> child (rendered structure); fall back to full textContent
-    const textSpan = el.querySelector?.("span:first-child") as HTMLElement | null;
-    const rawText = textSpan ? (textSpan.textContent ?? "") : (el.textContent ?? "");
-    let text = rawText.replace(/^[•◦][\s\u00A0]?/, "").trim();
-    if (isSub) text = "  " + text;
-    lines.push(text);
-  });
-
-  return lines;
+/** Backspace at a bullet's start / Delete at the previous one's end. */
+function joinWithPrevious(bullets: Bullet[], row: number): Edit {
+  const prev = bullets[row - 1];
+  const cur = bullets[row];
+  // Joining into an empty bullet just removes the empty one.
+  const joined: Bullet = prev.text
+    ? { sub: prev.sub, text: prev.text + cur.text, links: [...prev.links, ...(cur.text ? cur.links : [])] }
+    : { ...cur, sub: prev.sub, links: [...prev.links, ...cur.links] };
+  return {
+    bullets: [...bullets.slice(0, row - 1), joined, ...bullets.slice(row + 1)],
+    caret: { row: row - 1, offset: prev.text.length },
+  };
 }

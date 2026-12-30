@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
+import { useEscape } from "../../hooks/useEscape";
 
 interface ModalProps {
   open: boolean;
@@ -10,13 +11,7 @@ interface ModalProps {
 export function Modal({ open, onClose, title, children }: ModalProps) {
   const backdropRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    if (open) document.addEventListener("keydown", handleKey);
-    return () => document.removeEventListener("keydown", handleKey);
-  }, [open, onClose]);
+  useEscape(open, onClose, true);
 
   if (!open) return null;
 
@@ -24,7 +19,9 @@ export function Modal({ open, onClose, title, children }: ModalProps) {
     <div
       ref={backdropRef}
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60"
-      onClick={(e) => {
+      // mousedown, not click: dragging a text selection out of the panel ends
+      // in a click on the backdrop and used to throw the dialog away.
+      onMouseDown={(e) => {
         if (e.target === backdropRef.current) onClose();
       }}
     >

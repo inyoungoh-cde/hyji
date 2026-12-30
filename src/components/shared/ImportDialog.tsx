@@ -1,19 +1,21 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Modal } from "./Modal";
 import { usePapersStore } from "../../stores/papers";
 import { useProjectsStore } from "../../stores/projects";
 import { resolveImportTarget, projectsInTreeOrder } from "../../lib/importTarget";
 import { useUiStore } from "../../stores/ui";
 import { extractPdfMeta } from "../../lib/pdfMeta";
-import { copyIntoProject, reclaimPaper } from "../../lib/relocate";
+import { copyIntoProject, reclaimPaper, samePath } from "../../lib/relocate";
 
 interface ImportDialogProps {
   open: boolean;
   onClose: () => void;
   droppedFilePath: string | null;
+  /** Dropped PDFs still waiting after this one. */
+  remaining?: number;
 }
 
-export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogProps) {
+export function ImportDialog({ open, onClose, droppedFilePath, remaining = 0 }: ImportDialogProps) {
   const [filePath, setFilePath] = useState("");
   const [storageMode, setStorageMode] = useState<"copy" | "link">("link");
   const [title, setTitle] = useState("");
@@ -38,7 +40,9 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
 
   const targetProject = projects.find((p) => p.id === targetProjectId) ?? null;
 
+  const extractingFor = useRef("");
   const applyFilePath = async (path: string) => {
+    extractingFor.current = path;
     setFilePath(path);
     const filename = path.split(/[/\\]/).pop() ?? "";
     const fallback = filename.replace(/\.pdf$/i, "");
@@ -46,9 +50,12 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
     setExtracting(true);
     try {
       const { title: extracted } = await extractPdfMeta(path);
-      if (extracted) setTitle(extracted);
+      // Another file may have been chosen while this one was read.
+      if (extracted && extractingFor.current === path) setTitle(extracted);
+    } catch {
+      /* the file name stays as the title */
     } finally {
-      setExtracting(false);
+      if (extractingFor.current === path) setExtracting(false);
     }
   };
 
@@ -72,36 +79,41 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
     }
   };
 
-  const attachPdf = async (paperId: string) => {
-    if (!filePath) return;
-
-    let finalPath = filePath;
-
+  /** Copies when asked to; a failed copy is linked, and said to be. */
+  const store = async (): Promise<{ path: string; storage: "copy" | "link" }> => {
     if (storageMode === "copy") {
       try {
-        finalPath = await copyIntoProject(filePath, targetProject?.folder_path);
+        return { path: await copyIntoProject(filePath, targetProject?.folder_path), storage: "copy" };
       } catch (err) {
-        console.error("Copy failed, falling back to link:", err);
+        const { message } = await import("@tauri-apps/plugin-dialog");
+        await message(`The PDF could not be copied (${String(err)}).\nIt is linked from its current location instead.`, { title: "Import PDF", kind: "warning" });
       }
     }
-
-    await updatePaper(paperId, {
-      pdf_path: finalPath,
-      pdf_storage: storageMode,
-    });
-    setActivePaper(paperId);
-    handleClose();
+    return { path: filePath, storage: "link" };
   };
+
+  const findByPdfPath = (path: string) =>
+    usePapersStore.getState().papers.find((p) => p.pdf_path && samePath(p.pdf_path, path));
 
   const handleAttachToCurrent = async () => {
-    if (activePaperId) await attachPdf(activePaperId);
-  };
-
-  const findByPdfPath = (path: string) => {
-    const norm = (p: string) => p.replace(/\//g, "\\").toLowerCase();
-    return usePapersStore
-      .getState()
-      .papers.find((p) => p.pdf_path && norm(p.pdf_path) === norm(path));
+    if (!activePaper || !filePath) return;
+    const { ask, message } = await import("@tauri-apps/plugin-dialog");
+    const owner = findByPdfPath(filePath);
+    if (owner && owner.id !== activePaper.id) {
+      await message(`This PDF already belongs to "${owner.title}".`, { title: "Import PDF", kind: "info" });
+      return;
+    }
+    if (activePaper.pdf_path && !samePath(activePaper.pdf_path, filePath)) {
+      const ok = await ask(
+        `"${activePaper.title}" already has a PDF. Replace it with this one?\n\nHighlights and memos stay at their old positions, which only fit the same document.`,
+        { title: "Import PDF", kind: "warning" }
+      );
+      if (!ok) return;
+    }
+    const { path, storage } = await store();
+    await updatePaper(activePaper.id, { pdf_path: path, pdf_storage: storage });
+    setActivePaper(activePaper.id);
+    handleClose();
   };
 
   const handleCreateNew = async () => {
@@ -119,14 +131,7 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
     // Resolve final path first (copy if needed) so the paper record is created
     // with pdf_path already set. This ensures autoExtractForPapers sees the path
     // immediately and extracts from the PDF rather than falling back to the title.
-    let finalPath = filePath;
-    if (storageMode === "copy") {
-      try {
-        finalPath = await copyIntoProject(filePath, targetProject?.folder_path);
-      } catch (err) {
-        console.error("Copy failed, falling back to link:", err);
-      }
-    }
+    const { path: finalPath, storage } = await store();
 
     // The copy destination may also already be tracked (re-importing a file
     // that was previously copied into the project folder).
@@ -137,7 +142,7 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
       return;
     }
 
-    const paper = await createPaper(title || "Untitled Paper", targetProjectId, finalPath, storageMode);
+    const paper = await createPaper(title || "Untitled Paper", targetProjectId, finalPath, storage);
     setActivePaper(paper.id);
     handleClose();
   };
@@ -149,8 +154,10 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
     onClose();
   };
 
+  const forNewPaper = <span className="normal-case font-normal tracking-normal"> — for a new paper</span>;
+
   return (
-    <Modal open={open} onClose={handleClose} title="Import PDF">
+    <Modal open={open} onClose={handleClose} title={remaining > 0 ? `Import PDF (${remaining} more after this)` : "Import PDF"}>
       <div className="flex flex-col gap-3">
         {/* PDF file path */}
         <div>
@@ -173,11 +180,10 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
           </div>
         </div>
 
-        {/* Title — only when creating new */}
-        {!activePaper && (
+        {/* Title */}
           <div>
             <label className="block text-caption font-bold uppercase tracking-wider text-text-tertiary mb-1">
-              Title
+              Title{activePaper && forNewPaper}
               {extracting && (
                 <span className="ml-2 text-accent normal-case font-normal tracking-normal">extracting…</span>
               )}
@@ -189,7 +195,6 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
               className="w-full bg-bg-tertiary text-body text-text-primary rounded px-2 py-1.5 outline-none border border-transparent focus:border-accent/40 transition-colors selectable"
             />
           </div>
-        )}
 
         {/* Storage mode */}
         <div>
@@ -230,11 +235,10 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
           </div>
         </div>
 
-        {/* Project selector — only when creating new */}
-        {!activePaper && (
+        {/* Project */}
           <div>
             <label className="block text-caption font-bold uppercase tracking-wider text-text-tertiary mb-1">
-              Project
+              Project{activePaper && forNewPaper}
             </label>
             <select
               value={targetProjectId ?? ""}
@@ -249,7 +253,6 @@ export function ImportDialog({ open, onClose, droppedFilePath }: ImportDialogPro
               ))}
             </select>
           </div>
-        )}
 
         {/* Action buttons */}
         <div className="flex justify-end gap-2 mt-1">

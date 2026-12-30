@@ -1,108 +1,23 @@
-import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { usePapersStore } from "../../stores/papers";
-import { onMenuEvent } from "../../lib/menuEvents";
-import { ExportDialog } from "../shared/ExportDialog";
-import type { Paper, Level } from "../../types";
+import { useState } from "react";
+import { emitMenuEvent } from "../../lib/menuEvents";
+import { useUiStore } from "../../stores/ui";
+import { SORT_KEYS, useLibraryStore } from "../../stores/library";
+import { useVisiblePapers } from "../../hooks/usePaperFilter";
 import { LEVELS } from "../../types";
 import { LEVEL_COLOR, LEVEL_HINT, REVISIT_COLOR, REVISIT_HINT, levelStars } from "../../lib/level";
 
-interface PaperControlsProps {
-  levelFilter: Level | null;
-  onLevelFilter: (v: Level | null) => void;
-  revisitOnly: boolean;
-  onRevisitOnly: (v: boolean) => void;
-  sortBy: string;
-  onSortBy: (v: string) => void;
-  selectMode: boolean;
-  onSelectMode: (v: boolean) => void;
-  selectedIds: Set<string>;
-  onSelectAll: (ids: string[]) => void;
-  onSelectNone: () => void;
-  searchQuery: string;
-  onSearchQuery: (v: string) => void;
-}
+export function PaperControls() {
+  const { levelFilter, revisitOnly, sortBy, selectMode, selectedIds, searchQuery, setSortBy, setSelectMode, setSelection } =
+    useLibraryStore();
+  const onLevelFilter = (v: typeof levelFilter) => useLibraryStore.setState({ levelFilter: v });
+  const onRevisitOnly = (v: boolean) => useLibraryStore.setState({ revisitOnly: v });
+  const onSearchQuery = (v: string) => useLibraryStore.setState({ searchQuery: v });
+  const keywordFilter = useUiStore((s) => s.keywordFilter);
+  const setKeywordFilter = useUiStore((s) => s.setKeywordFilter);
+  const visiblePapers = useVisiblePapers();
+  const [showSearch, setShowSearch] = useState(!!searchQuery);
 
-export function PaperControls({
-  levelFilter, onLevelFilter,
-  revisitOnly, onRevisitOnly,
-  sortBy, onSortBy,
-  selectMode, onSelectMode,
-  selectedIds, onSelectAll, onSelectNone,
-  searchQuery, onSearchQuery,
-}: PaperControlsProps) {
-  const { papers } = usePapersStore();
-  const [showSearch, setShowSearch] = useState(false);
-  const [exportPapers, setExportPapers] = useState<Paper[] | null>(null);
-  const papersRef = useRef(papers);
-  const selectedIdsRef = useRef(selectedIds);
-  useEffect(() => { papersRef.current = papers; }, [papers]);
-  useEffect(() => { selectedIdsRef.current = selectedIds; }, [selectedIds]);
-
-  const hasFilters = levelFilter || revisitOnly || searchQuery.trim();
-
-  const openExportDialog = (papersToExport: Paper[]) => {
-    if (papersToExport.length === 0) return;
-    setExportPapers(papersToExport);
-  };
-
-  const handleExportSelected = async () => {
-    const ids = selectedIdsRef.current;
-    const selected = papersRef.current.filter((p) => ids.has(p.id));
-    if (selected.length === 0) {
-      const { message } = await import("@tauri-apps/plugin-dialog");
-      await message(
-        "No papers selected. Ctrl+click / Shift+click papers in the sidebar, or turn on Selection Mode (Ctrl+Shift+S) and check the papers you want to export.",
-        { title: "Export Selected", kind: "info" }
-      );
-      return;
-    }
-    openExportDialog(selected);
-  };
-
-  const handleExportAll = () => {
-    if (papersRef.current.length === 0) return;
-    openExportDialog(papersRef.current);
-  };
-
-  // Menu event connections
-  useEffect(() => {
-    const unsubs = [
-      onMenuEvent("selection-mode", () => onSelectMode(!selectMode)),
-      onMenuEvent("export-selected", handleExportSelected),
-      onMenuEvent("export-all", handleExportAll),
-      // NOTE: "find-paper" opens the global search overlay (App.tsx) as of
-      // v1.0.4; the sidebar filter stays reachable via the ⌕ button.
-      // "delete-paper" is handled in PdfViewer (which also closes the tab).
-    ];
-    return () => unsubs.forEach((fn) => fn());
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectMode]);
-
-  // Ctrl+Shift+S to toggle selection mode
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.shiftKey && (e.key === "S" || e.key === "s")) {
-        e.preventDefault();
-        onSelectMode(!selectMode);
-      }
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [selectMode, onSelectMode]);
-
-  // Ctrl+Shift+F is owned by the global search overlay (App.tsx).
-
-  // Gray out File > Export Selected... while nothing is selected. Ctrl/Shift
-  // click selections count too, not only checkbox (select-mode) ones.
-  // Disabled on unmount too: with the sidebar hidden there is no selection.
-  useEffect(() => {
-    const enabled = selectedIds.size > 0;
-    invoke("set_export_selected_enabled", { enabled }).catch(() => undefined);
-  }, [selectMode, selectedIds]);
-  useEffect(() => () => {
-    invoke("set_export_selected_enabled", { enabled: false }).catch(() => undefined);
-  }, []);
+  const hasFilters = levelFilter || revisitOnly || searchQuery.trim() || keywordFilter;
 
   return (
     <div className="flex flex-col">
@@ -117,7 +32,7 @@ export function PaperControls({
               and made the ✕ / ⚑ land on the wrong line). */}
           <select
             value={sortBy}
-            onChange={(e) => onSortBy(e.target.value)}
+            onChange={(e) => setSortBy(SORT_KEYS.find((k) => k === e.target.value) ?? "manual")}
             className="text-caption bg-bg-tertiary text-text-secondary border border-border rounded px-1 py-0 outline-none focus:border-accent/40 cursor-pointer max-w-[72px]"
             title="Sort papers"
           >
@@ -130,14 +45,19 @@ export function PaperControls({
             <option value="revisit">Revisit ⚑</option>
           </select>
           <button
-            onClick={() => setShowSearch((s) => !s)}
+            onClick={() => {
+              // Closing the box also clears it: an invisible filter looks like
+              // papers went missing.
+              if (showSearch) onSearchQuery("");
+              setShowSearch(!showSearch);
+            }}
             className={`text-section transition-colors ${showSearch ? "text-accent" : "text-text-tertiary hover:text-text-secondary"}`}
-            title="Search papers (Ctrl+Shift+F)"
+            title="Filter this list by title, author, venue or summary"
           >
             ⌕
           </button>
           <button
-            onClick={() => { onSelectMode(!selectMode); }}
+            onClick={() => setSelectMode(!selectMode)}
             className={`text-caption font-bold uppercase tracking-wider px-1.5 py-0.5 rounded transition-colors ${
               selectMode ? "bg-accent text-bg-primary" : "text-text-tertiary hover:text-accent"
             }`}
@@ -156,7 +76,7 @@ export function PaperControls({
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchQuery(e.target.value)}
-            placeholder="Search papers…"
+            placeholder="Filter papers…"
             className="w-full bg-bg-tertiary border border-border rounded-[6px] px-2 py-0.5 text-small text-text-primary placeholder:text-text-tertiary outline-none focus:border-accent/40"
           />
         </div>
@@ -194,7 +114,7 @@ export function PaperControls({
         </button>
         {hasFilters && (
           <button
-            onClick={() => { onLevelFilter(null); onRevisitOnly(false); onSearchQuery(""); }}
+            onClick={() => { onLevelFilter(null); onRevisitOnly(false); onSearchQuery(""); setKeywordFilter(null); }}
             className="px-1 py-0.5 rounded text-caption border-transparent text-text-tertiary hover:text-accent transition-colors ml-0.5"
             title="Clear filters"
           >
@@ -203,17 +123,33 @@ export function PaperControls({
         )}
       </div>
 
+      {/* Keyword picked in the graph — shown here too, since the graph may be
+          collapsed or scoped to another folder. */}
+      {keywordFilter && (
+        <div className="px-3 pb-1.5 -mt-0.5">
+          <button
+            onClick={() => setKeywordFilter(null)}
+            className="max-w-full flex items-center gap-1 px-1.5 py-0.5 rounded-full text-caption border border-accent/40 bg-accent/10 text-accent hover:bg-accent/20 transition-colors"
+            title={`Showing papers with the keyword "${keywordFilter}" — click to clear`}
+          >
+            <span className="truncate"># {keywordFilter}</span>
+            <span className="shrink-0">✕</span>
+          </button>
+        </div>
+      )}
+
       {/* Select mode toolbar */}
       {selectMode && (
         <div className="px-3 pb-1.5 flex items-center gap-2 border-t border-border pt-1.5">
           <button
-            onClick={() => onSelectAll(papers.map((p) => p.id))}
+            onClick={() => setSelection(new Set(visiblePapers.map((p) => p.id)))}
+            title={hasFilters ? "Select every paper that matches the filters" : "Select every paper"}
             className="text-caption text-accent hover:opacity-80"
           >
             All
           </button>
           <button
-            onClick={onSelectNone}
+            onClick={() => setSelection(new Set())}
             className="text-caption text-text-tertiary hover:text-text-secondary"
           >
             None
@@ -226,7 +162,7 @@ export function PaperControls({
       {selectMode && (
         <div className="px-2 pb-2 flex flex-col gap-1">
           <button
-            onClick={handleExportSelected}
+            onClick={() => emitMenuEvent("export-selected")}
             disabled={selectedIds.size === 0}
             className="w-full flex items-center justify-between px-2 py-1 rounded-[5px] border border-accent/40 bg-accent/10 hover:bg-accent/20 disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
           >
@@ -236,12 +172,6 @@ export function PaperControls({
         </div>
       )}
 
-      {exportPapers && (
-        <ExportDialog
-          papers={exportPapers}
-          onClose={() => setExportPapers(null)}
-        />
-      )}
     </div>
   );
 }

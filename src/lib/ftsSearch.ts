@@ -115,10 +115,26 @@ export async function indexedPageText(paperId: string, page: number): Promise<st
   return rows[0]?.body ?? "";
 }
 
-export async function indexPaper(paper: Paper): Promise<void> {
+const indexing = new Map<string, Promise<void>>();
+
+/** One run per paper at a time: the background pass and a document search
+ *  can ask for the same paper, and two runs would store every page twice. */
+function indexPaper(paper: Paper): Promise<void> {
+  const key = `${paper.id}\n${paper.pdf_path}`;
+  const running = indexing.get(key);
+  if (running) return running;
+  const run = writeIndex(paper).finally(() => indexing.delete(key));
+  indexing.set(key, run);
+  return run;
+}
+
+async function writeIndex(paper: Paper): Promise<void> {
   if (!paper.pdf_path || !(await ensureTables())) return;
   const db = await getDb();
   const pages = await extractPages(paper.pdf_path);
+  // Deleted while its text was being read: don't leave orphan rows.
+  const alive = await db.select<unknown[]>("SELECT 1 FROM papers WHERE id = ?", [paper.id]);
+  if (alive.length === 0) return;
   await db.execute("DELETE FROM pdf_fts WHERE paper_id = ?", [paper.id]);
   // Multi-row INSERTs: one statement (one fsync) per batch instead of one per
   // page — a 700-page volume went through ~700 separate writes. Explicit
@@ -146,44 +162,56 @@ export async function indexPaper(paper: Paper): Promise<void> {
   );
 }
 
-let indexingInFlight = false;
+let queue: Promise<void> = Promise.resolve();
 
 /**
  * Index every paper whose PDF is not indexed yet (or whose file path
- * changed). Runs sequentially in the background; safe to call repeatedly.
+ * changed). Passes run one after another in the background — a request made
+ * during a pass is served after it, not dropped; safe to call repeatedly.
  */
-export async function ensureLibraryIndexed(papers: Paper[]): Promise<void> {
-  if (indexingInFlight || !(await ensureTables())) return;
-  indexingInFlight = true;
-  try {
-    const db = await getDb();
-    const meta = await db.select<{ paper_id: string; pdf_path: string }[]>(
-      "SELECT paper_id, pdf_path FROM fts_index_meta"
-    );
-    const indexed = new Map(meta.map((m) => [m.paper_id, m.pdf_path]));
-    for (const paper of papers) {
-      if (!paper.pdf_path) continue;
-      if (indexed.get(paper.id) === paper.pdf_path) continue;
-      try {
-        await indexPaper(paper);
-      } catch (e) {
-        // Missing/unreadable file — skip, retry next session
-        console.warn(`[hyji fts] index failed for "${paper.title}":`, e);
-      }
-      // Yield between papers so indexing never blocks the UI
-      await new Promise((r) => setTimeout(r, 50));
+export function ensureLibraryIndexed(papers: Paper[]): Promise<void> {
+  return enqueuePass(() => indexMissing(papers));
+}
+
+function enqueuePass(pass: () => Promise<void>): Promise<void> {
+  const run = queue.then(pass);
+  queue = run.catch(() => undefined);
+  return run;
+}
+
+async function indexMissing(papers: Paper[]): Promise<void> {
+  if (!(await ensureTables())) return;
+  const db = await getDb();
+  const meta = await db.select<{ paper_id: string; pdf_path: string }[]>(
+    "SELECT paper_id, pdf_path FROM fts_index_meta"
+  );
+  const indexed = new Map(meta.map((m) => [m.paper_id, m.pdf_path]));
+  for (const paper of papers) {
+    if (!paper.pdf_path) continue;
+    if (indexed.get(paper.id) === paper.pdf_path) continue;
+    try {
+      await indexPaper(paper);
+    } catch (e) {
+      // Missing/unreadable file — skip, retry next session
+      console.warn(`[hyji fts] index failed for "${paper.title}":`, e);
     }
-  } finally {
-    indexingInFlight = false;
+    // Yield between papers so indexing never blocks the UI
+    await new Promise((r) => setTimeout(r, 50));
   }
 }
 
-export async function rebuildLibraryIndex(papers: Paper[]): Promise<void> {
+export async function clearLibraryIndex(): Promise<void> {
   if (!(await ensureTables())) return;
   const db = await getDb();
   await db.execute("DELETE FROM pdf_fts");
   await db.execute("DELETE FROM fts_index_meta");
-  await ensureLibraryIndexed(papers);
+}
+
+export function rebuildLibraryIndex(papers: Paper[]): Promise<void> {
+  return enqueuePass(async () => {
+    await clearLibraryIndex();
+    await indexMissing(papers);
+  });
 }
 
 function makeLikeSnippet(body: string, query: string): string {

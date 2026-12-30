@@ -63,16 +63,21 @@ export const useKeywordsStore = create<KeywordsState>((set, get) => ({
     let attemptedChanged = false;
     for (const paper of papers) {
       if (papersWithKeywords.has(paper.id) || attempted.has(paper.id)) continue;
-      const extracted = await extractBest(paper);
+      try {
+        const extracted = await extractBest(paper);
+        for (const kw of extracted) {
+          await db.execute(
+            "INSERT OR IGNORE INTO keywords (paper_id, keyword, source) VALUES (?, ?, 'auto')",
+            [paper.id, kw]
+          );
+        }
+        if (extracted.length > 0) changed = true;
+      } catch (e) {
+        // One unreadable PDF (or a paper deleted meanwhile) must not stop the rest
+        console.warn(`[hyji keywords] extraction failed for "${paper.title}":`, e);
+      }
       attempted.add(paper.id);
       attemptedChanged = true;
-      for (const kw of extracted) {
-        await db.execute(
-          "INSERT OR IGNORE INTO keywords (paper_id, keyword, source) VALUES (?, ?, 'auto')",
-          [paper.id, kw]
-        );
-      }
-      if (extracted.length > 0) changed = true;
     }
     if (attemptedChanged) saveAttempted(attempted);
 

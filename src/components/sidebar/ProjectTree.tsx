@@ -3,9 +3,12 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useProjectsStore } from "../../stores/projects";
 import { usePapersStore } from "../../stores/papers";
 import { useUiStore } from "../../stores/ui";
+import { useLibraryStore } from "../../stores/library";
+import { usePaperFilter } from "../../hooks/usePaperFilter";
+import { isModalOpen, useEscape } from "../../hooks/useEscape";
 import { useTreeDrag, SWIPE_MAX, type DragItem, type DropHint, type DropZone } from "../../hooks/useTreeDrag";
 import { onMenuEvent, emitMenuEvent } from "../../lib/menuEvents";
-import type { Project, Paper, Level } from "../../types";
+import type { Project, Paper } from "../../types";
 import { LEVEL_COLOR, LEVEL_HINT, LEVEL_RANK, REVISIT_COLOR, REVISIT_HINT, levelStars, normalizeLevel } from "../../lib/level";
 
 function sortPapers(papers: Paper[], sortBy: string): Paper[] {
@@ -33,17 +36,6 @@ const SWIPE_REVEAL = 64;
 const SWIPE_ACT = 72;
 const SWIPE_FULL = SWIPE_MAX - 12;
 
-interface ProjectTreeProps {
-  levelFilter: Level | null;
-  revisitOnly: boolean;
-  sortBy: string;
-  selectMode: boolean;
-  selectedIds: Set<string>;
-  onToggleSelect: (id: string) => void;
-  onSetSelection: (ids: Set<string>) => void;
-  searchQuery: string;
-}
-
 interface PaperContextMenu {
   x: number;
   y: number;
@@ -59,19 +51,15 @@ type FlatRow =
   | { kind: "paper"; paper: Paper; indent: number }
   | { kind: "unassigned-header" };
 
-export function ProjectTree({
-  levelFilter,
-  revisitOnly,
-  sortBy,
-  selectMode,
-  selectedIds,
-  onToggleSelect,
-  onSetSelection,
-  searchQuery,
-}: ProjectTreeProps) {
-  const { projects, fetchProjects, createProject, renameProject, deleteProject, moveProject, setProjectFolder } =
+export function ProjectTree() {
+  const { sortBy, selectMode, selectedIds, collapsed: collapsedProjects } = useLibraryStore();
+  const setCollapsedProjects = useLibraryStore((s) => s.setCollapsed);
+  const onToggleSelect = useLibraryStore((s) => s.toggleSelected);
+  const onSetSelection = useLibraryStore((s) => s.setSelection);
+  const matchesFilter = usePaperFilter();
+  const { projects, createProject, renameProject, deleteProject, moveProject, setProjectFolder } =
     useProjectsStore();
-  const { papers, fetchPapers, updatePaper, deletePapers, movePapers, placePapers } = usePapersStore();
+  const { papers, updatePaper, deletePapers, movePapers, placePapers } = usePapersStore();
   const selectedProjectId = useUiStore((s) => s.selectedProjectId);
   const setSelectedProject = useUiStore((s) => s.setSelectedProject);
   const activePaperId = useUiStore((s) => s.activePaperId);
@@ -89,9 +77,6 @@ export function ProjectTree({
 
   // Row left swiped open, delete button showing (iOS-list style)
   const [swipeOpenId, setSwipeOpenId] = useState<string | null>(null);
-
-  // Collapse state
-  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(new Set());
 
   // Selection helpers: the latest selection for stable callbacks, and the
   // anchor row for Shift+click ranges.
@@ -117,8 +102,6 @@ export function ProjectTree({
   const paperInputRef = useRef<HTMLInputElement>(null);
 
   const rootProjects = useMemo(() => projects.filter((p) => !p.parent_id), [projects]);
-
-  useEffect(() => { fetchProjects(); fetchPapers(); }, [fetchProjects, fetchPapers]);
 
   useEffect(() => {
     return onMenuEvent("new-project", async () => {
@@ -423,25 +406,26 @@ export function ProjectTree({
     }
   };
 
-  // Delete removes the multi-selection; Escape clears it (select-mode's own
-  // Escape lives in Sidebar) and closes a swiped-open row.
+  useEscape(!selectMode && selectedIds.size > 0, () => onSetSelection(new Set()));
+  useEscape(!!swipeOpenId, () => setSwipeOpenId(null));
+  useEscape(!!projectContextMenu || !!paperContextMenu, () => {
+    setProjectContextMenu(null);
+    setPaperContextMenu(null);
+  });
+
+  // Delete removes the multi-selection.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       const typing = !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
-      if (e.key === "Escape") {
-        if (swipeOpenId) setSwipeOpenId(null);
-        if (!selectMode && !typing && selectedIds.size > 0) onSetSelection(new Set());
-        return;
-      }
-      if (e.key === "Delete" && !typing && selectedIds.size > 0) {
+      if (e.key === "Delete" && !typing && selectedIds.size > 0 && !isModalOpen()) {
         e.preventDefault();
         handleDeletePapers([...selectedIds]);
       }
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [selectedIds, selectMode, swipeOpenId, onSetSelection, handleDeletePapers]);
+  }, [selectedIds, handleDeletePapers]);
 
   // ── Collapse ──
 
@@ -458,19 +442,10 @@ export function ProjectTree({
 
   const getFilteredPapers = useCallback((paperList: Paper[]) => {
     return sortPapers(
-      paperList.filter((p) => {
-        if (levelFilter && normalizeLevel(p.level) !== levelFilter) return false;
-        if (revisitOnly && !p.revisit) return false;
-        if (searchQuery.trim()) {
-          const q = searchQuery.toLowerCase();
-          const hay = [p.title, p.authors, p.first_author, p.venue, p.summary].join(" ").toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      }),
+      paperList.filter(matchesFilter),
       sortBy
     );
-  }, [levelFilter, revisitOnly, sortBy, searchQuery]);
+  }, [matchesFilter, sortBy]);
 
   // (Project rendering is now handled inline via flatRows virtualization)
 
@@ -655,7 +630,7 @@ export function ProjectTree({
               onBlur={commitPaperRename}
               onKeyDown={(e) => {
                 if (e.key === "Enter") { e.stopPropagation(); commitPaperRename(); }
-                if (e.key === "Escape") { e.stopPropagation(); setEditingPaperId(null); }
+                if (e.key === "Escape") { e.preventDefault(); setEditingPaperId(null); }
               }}
               onClick={(e) => e.stopPropagation()}
               className="bg-bg-tertiary text-text-primary text-body border border-accent rounded px-1 py-0 outline-none flex-1 min-w-0 selectable"
@@ -817,7 +792,7 @@ export function ProjectTree({
                           onBlur={commitProjectRename}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") commitProjectRename();
-                            if (e.key === "Escape") setEditingId(null);
+                            if (e.key === "Escape") { e.preventDefault(); setEditingId(null); }
                           }}
                           onClick={(e) => e.stopPropagation()}
                           className="bg-bg-tertiary text-text-primary text-body border border-accent rounded px-1 py-0 outline-none flex-1 min-w-0 selectable"

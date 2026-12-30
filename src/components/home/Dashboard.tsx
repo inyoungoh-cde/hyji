@@ -2,6 +2,7 @@ import { useState, useRef, useMemo, Fragment } from "react";
 import { usePapersStore } from "../../stores/papers";
 import { useProjectsStore } from "../../stores/projects";
 import { useUiStore } from "../../stores/ui";
+import { useLibraryStore } from "../../stores/library";
 import type { Paper, Project } from "../../types";
 import { LEVEL_COLOR, REVISIT_COLOR } from "../../lib/level";
 import { LevelBadge, RevisitBadge } from "../shared/LevelBadge";
@@ -48,11 +49,19 @@ export function Dashboard({ onImportPdf, onSmartPaste }: DashboardProps) {
 
   const handleProjectKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") handleCreateProject();
-    if (e.key === "Escape") { setCreatingProject(false); setNewProjectName(""); }
+    if (e.key === "Escape") { e.preventDefault(); setCreatingProject(false); setNewProjectName(""); }
   };
 
   const handleProjectClick = (projectId: string) => {
     setSelectedProject(projectId);
+    // The folder's papers are listed in the sidebar — make sure they show.
+    const ui = useUiStore.getState();
+    if (!ui.sidebarVisible) ui.toggleSidebar();
+    useLibraryStore.getState().setCollapsed((prev) => {
+      const next = new Set(prev);
+      for (let id: string | null = projectId; id; id = projects.find((p) => p.id === id)?.parent_id ?? null) next.delete(id);
+      return next;
+    });
   };
 
   // Papers per folder: `own` = directly inside, `total` = including every

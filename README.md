@@ -49,7 +49,7 @@ Other tools let you manage papers. HYJI lets you **think through** them.
 
 ### Reading
 
-- **PDF viewer** — Continuous scroll, zoom (Ctrl+wheel, Ctrl+= / Ctrl+-, fit width), Focus Mode (Ctrl+L) for distraction-free reading. Papers open fitted to the window by default (Tools → Auto Fit Width on Open; uncheck it to open at 100 %). Clickable web links and internal links to references, figures and sections, with a *Back to reading* button to return. Korean/Japanese/Chinese PDFs render, select and search correctly.
+- **PDF viewer** — Continuous scroll, zoom (Ctrl+wheel, Ctrl+= / Ctrl+-, fit width), Focus Mode (Ctrl+L) for distraction-free reading. Papers open fitted to the window and stay fitted when you maximize it, move it to another monitor or toggle a panel, until you zoom yourself (Tools → Auto Fit Width on Open; uncheck it to open at 100 %). Zooming keeps your place. Clickable web links and internal links to references, figures and sections, with a *Back to reading* button to return. Korean/Japanese/Chinese PDFs render, select and search correctly.
 - **Large files** — Proceedings volumes and scanned books (hundreds of MB) open in well under a second: PDFium reads only the parts of the file it needs, so a 736-page, 260 MB volume opens with about 65 MB of app memory, and any zoom level renders.
 - **Hinted, pixel-exact text on every monitor** — PDFium draws the pages with font hinting and HYJI puts them on screen 1:1 on device pixels, so stroke weight is uniform and Focus Mode on a 100 %-scale portrait monitor reads like Edge or Acrobat. Text selection, highlights, links and search use the same engine, so highlights land exactly on the glyphs. Pages re-render when the window moves between monitors with different scaling. Preferences → *PDF render engine* can switch to the classic pdf.js renderer for a document that needs it (also the automatic fallback), and *PDF text rendering* adds optional stroke darkening (Off by default — the crispest).
 - **PDF dark mode** (Ctrl+D) — Inverted night reading that keeps figures and photos in their true colors; citation cards switch to a light palette to stay readable.
@@ -62,7 +62,7 @@ Other tools let you manage papers. HYJI lets you **think through** them.
 - **Highlights, underlines, strikeouts & memos** — Four colors each and an auto-appearing selection menu after you drag-select. Hover a memo's marked text to read the memo in place (click to edit); the 📝 margin icon works too. Links and citation previews keep working under any markup.
 - **Send to Differentiation / Questions** — Selected text becomes a linked bullet in the tracker; the 🔗 icon jumps back to the exact sentence.
 - **True two-way interop** — "Save annotations to PDF" writes standard annotations that Adobe Acrobat and other viewers display and edit; annotations made elsewhere are imported as editable HYJI annotations (Tools → Import Annotations from PDF).
-- **Structured notes** — Summary / Differentiation / Questions bullet editors on top; collapsible metadata (type, authors, venue, DOI ↗, abstract, keywords) below.
+- **Structured notes** — Summary / Differentiation / Questions bullet editors on top (Enter splits a bullet at the caret, Shift+Enter makes the rest a sub-bullet); collapsible metadata (type, authors, venue, DOI ↗, abstract, keywords) below.
 
 ### Organizing
 
@@ -70,7 +70,7 @@ Other tools let you manage papers. HYJI lets you **think through** them.
 - **Project tree** — Folders nest to any depth (right-click → New Subfolder, or drag a folder onto another) with papers inline. Drag and drop anything: a paper before/after another paper or into a folder, a folder before/after another folder or inside it — a blue line shows where it lands. Deleting a folder moves its papers and subfolders up into the parent folder. F2 to rename; "Move to" in the context menu shows the real folder hierarchy.
 - **Multi-select** — Ctrl+click, Shift+click ranges; right-click to move or delete the whole selection, Delete key, drag them all at once.
 - **Swipe gestures** — Drag a paper row left to reveal Delete (all the way for the confirmation directly); drag right to toggle ⚑ Revisit.
-- **Keyword graph** — D3 force-directed graph of keyword co-occurrence (auto-extracted from PDF metadata, editable per paper); click a node to filter, Ctrl+G for full screen.
+- **Keyword graph** — D3 force-directed graph of keyword co-occurrence (auto-extracted from PDF metadata, editable per paper); click a node to filter the sidebar, Ctrl+G for full screen.
 - **Dashboard** — Home screen with recent papers, level/revisit counts, the project folder tree (with paper counts per folder) and quick actions.
 
 ### Metadata & export
@@ -85,7 +85,7 @@ Other tools let you manage papers. HYJI lets you **think through** them.
 - **Three resizable panels** — Sidebar · viewer · tracker with draggable splitters; View → Reset Panel Sizes (or double-click a splitter) restores the defaults. Startup layout preference: research hub or viewer-only.
 - **PDFs stay connected** — Rename or move a PDF, or any folder above it, and the paper follows it (same drive). For anything else, Tools → Find Missing PDFs… finds the new locations and reconnects them in one step, with notes and highlights intact.
 - **Import destination** — Preferences chooses where new papers land when no folder is selected: Unassigned (default) or a folder of your choice.
-- **Auto-backup** — Backup folder, interval, only-on-change and keep-last-N rotation in Preferences; a final backup on exit if anything changed.
+- **Auto-backup** — Backup folder, interval, only-on-change and keep-last-N rotation in Preferences; a final backup on exit if anything changed. Restoring checks the backup first and keeps a copy of the current data.
 - **In-app updates** — Help → Check for Updates… shows what's new and installs the next version in place; an automatic check at launch is available but off by default.
 - **100% local** — SQLite database on your disk. No account, no cloud, no tracking. Works offline forever — and an **Offline mode** switch in Preferences guarantees it.
 
@@ -199,7 +199,7 @@ The built installer will be at `src-tauri/target/release/bundle/msi/`.
 
 ### "Save annotations to PDF" over the original file shows highlights twice
 
-**Cause:** "Save annotations to PDF" writes standard `/Highlight` / `/Underline` / `/StrikeOut` annotations into the file. If you save over the paper's own PDF instead of the suggested `…_annotated.pdf`, the viewer then draws the in-file annotations *and* HYJI's own overlay for the same text.
+**Cause:** "Save annotations to PDF" writes standard `/Highlight` / `/Underline` / `/StrikeOut` annotations into the file. If you save over the paper's own PDF instead of the suggested `…_annotated.pdf`, the viewer then draws the in-file annotations *and* HYJI's own overlay for the same text. HYJI asks before it does this.
 
 **Fix:** Save to a separate file (the default), or run **Tools → Import Annotations from PDF** on the overwritten file — it strips the in-file copies and keeps HYJI's editable ones.
 
@@ -245,6 +245,13 @@ Please keep PRs focused — one feature or fix per PR.
 
 The three most recent releases; every release since 0.1 is in [CHANGELOG.md](./CHANGELOG.md) (releases before 2.0 were renumbered to a two-part scheme there — original git tags are unchanged).
 
+### v3.7 (Dec 2026)
+
+- Auto Fit Width keeps the page fitted when you maximize, change monitors or toggle panels, until you zoom yourself
+- Enter / Shift+Enter inside a note moves the text after the caret into the new bullet / sub-bullet
+- Backups now always contain the latest changes (make a new one after updating); Restore checks the file and keeps a copy of your current data
+- Many fixes to shortcuts, Esc, search, sidebar filters, memos, importing and Smart Paste
+
 ### v3.6 (Dec 2026)
 
 - PDFs stay connected after renaming or moving the file or its folders
@@ -258,12 +265,7 @@ The three most recent releases; every release since 0.1 is in [CHANGELOG.md](./C
 - Deleting a folder moves its papers and subfolders into the parent folder (was: Unassigned), after a confirmation
 - Preferences → Import destination: Unassigned (default) or a chosen folder
 
-### v3.4 (Sep 2026)
-- Hover an in-text citation like [47] to see the referenced paper — first author et al., title, abbreviated venue (e.g. ECCV) and year — in a small card; choose the fields in View → Citation Preview on Hover. Click still jumps to the bibliography with Back to reading
-- Bibliography entries found for every reference link in a 12-paper test library (numbered and author-year styles); field split verified at ≥ 99 % on 343 hand-checked entries
-- Venue name list extended to 302 entries with common aliases
-
-Older releases (3.3 → 0.1) are in the **[full changelog](./CHANGELOG.md)**.
+Older releases (3.4 → 0.1) are in the **[full changelog](./CHANGELOG.md)**.
 
 ---
 

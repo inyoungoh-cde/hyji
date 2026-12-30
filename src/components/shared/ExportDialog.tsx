@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { save } from "@tauri-apps/plugin-dialog";
+import { message, save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { Modal } from "./Modal";
 import { generateBibTeX, papersToCsv } from "../../lib/bibtex";
@@ -102,6 +102,8 @@ export function ExportDialog({ papers, onClose }: ExportDialogProps) {
         await writeTextFile(target, content);
         onClose();
       }
+    } catch (e) {
+      await message(`Export failed: ${String(e)}`, { title: "Export", kind: "error" });
     } finally {
       setBusy(false);
     }

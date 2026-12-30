@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::Local;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
@@ -88,6 +89,125 @@ pub fn save_config(app: &AppHandle, cfg: &BackupConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Writes the whole database as one self-contained file. The library runs in
+/// WAL mode: recent changes sit in `hyji.db-wal`, so copying `hyji.db` alone
+/// (as HYJI did before 3.7) could miss them. `dest` only appears once complete.
+fn snapshot(src: &Connection, dest: &Path) -> Result<(), String> {
+    let tmp = sibling(dest, ".tmp");
+    let _ = fs::remove_file(&tmp);
+    src.busy_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    let target = tmp.to_str().ok_or("The path is not valid Unicode.")?;
+    let written = src
+        .execute("VACUUM INTO ?1", [target])
+        .map_err(|e| e.to_string())
+        .and_then(|_| fs::rename(&tmp, dest).map_err(|e| e.to_string()));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn open_existing(path: &Path) -> Result<Connection, String> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| e.to_string())
+}
+
+/// Opens a backup without touching it or leaving files next to it.
+fn open_backup(path: &Path) -> Result<Connection, String> {
+    let wal = sibling(path, "-wal");
+    if fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(false) {
+        return open_existing(path); // a raw copy of the data folder, WAL included
+    }
+    let mut uri = String::from("file:");
+    let text = path.to_str().ok_or("The path is not valid Unicode.")?.replace('\\', "/");
+    if !text.starts_with('/') {
+        uri.push('/');
+    } else if text.starts_with("//") {
+        uri.push_str("//"); // network share: file:////server/share
+    }
+    for c in text.chars() {
+        match c {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3f"),
+            '#' => uri.push_str("%23"),
+            c => uri.push(c),
+        }
+    }
+    uri.push_str("?immutable=1");
+    Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Number of papers, or why the file cannot be a HYJI library.
+fn check_library(db: &Connection) -> Result<u32, String> {
+    let state: String = db
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|_| "it is not a SQLite database.".to_string())?;
+    if state != "ok" {
+        return Err(format!("the database is damaged ({state})."));
+    }
+    let tables: u32 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('papers', 'projects', 'annotations')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if tables != 3 {
+        return Err("it is not a HYJI database.".into());
+    }
+    db.query_row("SELECT count(*) FROM papers", [], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+
+/// Replaces `live` with `backup`. Nothing is touched until the backup has been
+/// checked and written out next to the live file.
+fn restore_into(live: &Path, backup: &Path) -> Result<(), String> {
+    let incoming = sibling(live, ".incoming");
+    {
+        let src = open_backup(backup)?;
+        check_library(&src)?;
+        snapshot(&src, &incoming)?;
+    }
+    let result = (|| {
+        if live.exists() {
+            let keep = live.with_file_name("hyji-before-restore.db");
+            let db = open_existing(live)?;
+            // A damaged library must still be replaceable: keep its raw file.
+            if snapshot(&db, &keep).is_err() {
+                fs::copy(live, &keep).map_err(|e| e.to_string())?;
+            }
+            // Fold the WAL in, so the old library stays whole if a step below fails.
+            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
+        // A leftover WAL would be replayed onto the restored file.
+        for suffix in ["-wal", "-shm"] {
+            let side = sibling(live, suffix);
+            if side.exists() {
+                fs::remove_file(&side).map_err(|e| format!("The database is still in use: {e}"))?;
+            }
+        }
+        fs::rename(&incoming, live).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&incoming);
+    }
+    result
+}
+
 fn rotate_backups(folder: &Path, keep: u32) {
     let entries = match fs::read_dir(folder) {
         Ok(e) => e,
@@ -139,19 +259,23 @@ pub fn perform_backup(app: &AppHandle) -> Result<(String, u64), String> {
 
     let stamp = Local::now().format("%Y-%m-%d_%H%M%S").to_string();
     let dest = folder.join(format!("hyji_backup_{stamp}.db"));
-    fs::copy(&src, &dest).map_err(|e| format!("Copy db: {e}"))?;
+    // Cleared first: a change made while the snapshot is written counts for the next one.
+    let state = app.state::<BackupState>();
+    state.dirty.store(false, Ordering::Relaxed);
+    if let Err(e) = open_existing(&src).and_then(|db| snapshot(&db, &dest)) {
+        state.dirty.store(true, Ordering::Relaxed);
+        return Err(format!("Copy db: {e}"));
+    }
     let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
 
     rotate_backups(&folder, cfg.backup_keep_count.max(1));
 
     let iso = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     {
-        let state = app.state::<BackupState>();
         if let Ok(mut s) = state.status.lock() {
             s.last_backup = Some(iso.clone());
             s.last_backup_size = Some(size);
         }
-        state.dirty.store(false, Ordering::Relaxed);
     }
 
     Ok((iso, size))
@@ -243,11 +367,105 @@ pub fn mark_db_dirty(state: State<'_, BackupState>) {
     state.dirty.store(true, Ordering::Relaxed);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+pub fn backup_database_to(app: AppHandle, path: String) -> Result<(), String> {
+    let (src, dest) = (db_path(&app)?, PathBuf::from(path));
+    if same_file(&src, &dest) {
+        return Err("Choose another file than HYJI's own database.".into());
+    }
+    snapshot(&open_existing(&src)?, &dest)
+}
+
+#[tauri::command(async)]
+pub fn inspect_backup(path: String) -> Result<u32, String> {
+    check_library(&open_backup(Path::new(&path))?)
+}
+
+#[tauri::command(async)]
+pub fn restore_database(app: AppHandle, path: String) -> Result<(), String> {
+    let (live, backup) = (db_path(&app)?, PathBuf::from(path));
+    if same_file(&live, &backup) {
+        return Err("This is HYJI's own database.".into());
+    }
+    restore_into(&live, &backup)
+}
+
+#[tauri::command(async)]
 pub fn trigger_manual_backup(app: AppHandle) -> Result<BackupStatus, String> {
     let (when, size) = perform_backup(&app)?;
     Ok(BackupStatus {
         last_backup: Some(when),
         last_backup_size: Some(size),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hyji-backup-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// WAL-mode library whose rows are still in the -wal file.
+    fn library(path: &Path, papers: u32) -> Connection {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE projects(id TEXT); CREATE TABLE annotations(id TEXT); CREATE TABLE papers(id TEXT);
+             CREATE VIRTUAL TABLE pdf_fts USING fts5(body, tokenize='trigram');",
+        )
+        .unwrap();
+        for i in 0..papers {
+            db.execute("INSERT INTO papers VALUES (?1)", [i.to_string()]).unwrap();
+        }
+        db
+    }
+
+    fn count(path: &Path) -> u32 {
+        check_library(&open_backup(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn snapshot_includes_changes_still_in_the_wal() {
+        let d = dir("wal");
+        let live = library(&d.join("hyji.db"), 7);
+        let out = d.join("백업 #1 100%.db");
+        snapshot(&open_existing(&d.join("hyji.db")).unwrap(), &out).unwrap();
+        assert_eq!(count(&out), 7);
+        // What the pre-3.7 backup did: the main file alone has none of it.
+        fs::copy(d.join("hyji.db"), d.join("raw.db")).unwrap();
+        assert!(check_library(&open_backup(&d.join("raw.db")).unwrap()).is_err());
+        drop(live);
+    }
+
+    #[test]
+    fn restore_replaces_the_library_and_keeps_the_old_one() {
+        let d = dir("restore");
+        drop(library(&d.join("other.db"), 3));
+        let live = d.join("hyji.db");
+        drop(library(&live, 5));
+        // A crash leaves a WAL behind; it must not leak into the restored file.
+        fs::write(d.join("hyji.db-wal"), b"stale").unwrap();
+        restore_into(&live, &d.join("other.db")).unwrap();
+        assert_eq!(count(&live), 3);
+        assert_eq!(count(&d.join("hyji-before-restore.db")), 5);
+        assert!(!d.join("hyji.db-wal").exists());
+    }
+
+    #[test]
+    fn a_wrong_file_changes_nothing() {
+        let d = dir("wrong");
+        let live = d.join("hyji.db");
+        drop(library(&live, 2));
+        fs::write(d.join("notes.db"), b"this is not a database at all, just text").unwrap();
+        drop(Connection::open(d.join("foreign.db")).unwrap().execute_batch("CREATE TABLE t(a)"));
+        assert!(restore_into(&live, &d.join("notes.db")).is_err());
+        assert!(restore_into(&live, &d.join("foreign.db")).is_err());
+        assert_eq!(count(&live), 2);
+        assert!(!d.join("hyji-before-restore.db").exists());
+    }
 }

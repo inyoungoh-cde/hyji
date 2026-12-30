@@ -121,6 +121,59 @@ body {
   user-select: none;
 }
 
+/* Bullet editor — the dot and the 🔗 × controls are pseudo-elements, so they
+   are never part of the editable text (lib/bulletDom.ts). */
+.hyji-bullets {
+  position: relative;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.hyji-bullets[data-empty]::before,
+.hyji-bullets:empty::before {
+  content: attr(data-placeholder);
+  color: var(--text-tertiary);
+  pointer-events: none;
+  position: absolute;
+  inset: 8px 12px auto 12px;
+}
+/* Room for the placeholder while the only bullet is still empty */
+.hyji-bullets[data-empty] > div::before {
+  content: none;
+}
+.hyji-bullets > div {
+  position: relative;
+  min-height: 20px;
+  padding-left: 16px;
+}
+.hyji-bullets > div[data-bullet="sub"] {
+  padding-left: 32px;
+}
+.hyji-bullets > div::before {
+  content: "•";
+  position: absolute;
+  left: 4px;
+}
+.hyji-bullets > div[data-bullet="sub"]::before {
+  content: "◦";
+  left: 20px;
+}
+.hyji-bullets > div[data-linked] {
+  padding-right: 36px;
+}
+.hyji-bullets > div[data-linked]::after {
+  content: "🔗 ×";
+  position: absolute;
+  right: 2px;
+  top: 0;
+  font-size: 0.85rem;
+  line-height: 20px;
+  opacity: 0.6;
+  white-space: nowrap;
+}
+.hyji-bullets > div[data-linked]:hover::after {
+  opacity: 1;
+}
+
 /* Allow selection in specific areas */
 .selectable {
   -webkit-user-select: text;

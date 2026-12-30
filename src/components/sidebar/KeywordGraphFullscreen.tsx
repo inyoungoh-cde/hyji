@@ -1,5 +1,6 @@
 import { useEffect, useRef, useMemo } from "react";
 import * as d3 from "d3";
+import { useEscape } from "../../hooks/useEscape";
 import { useKeywordsStore } from "../../stores/keywords";
 import { usePapersStore } from "../../stores/papers";
 import { useUiStore } from "../../stores/ui";
@@ -128,12 +129,7 @@ export function KeywordGraphFullscreen({ onClose }: Props) {
     return { nodes, links };
   }, [scopedKeywords, scopedPapers]);
 
-  // Escape key
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [onClose]);
+  useEscape(true, onClose, true);
 
   // D3 render
   useEffect(() => {

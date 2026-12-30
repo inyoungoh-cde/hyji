@@ -9,19 +9,29 @@ import { Toolbar } from "../pdf/Toolbar";
 import { ContextMenu } from "../pdf/ContextMenu";
 import { SmartPaste } from "../shared/SmartPaste";
 import { ImportDialog } from "../shared/ImportDialog";
-import { onMenuEvent, emitMenuEvent } from "../../lib/menuEvents";
+import { onMenuEvent } from "../../lib/menuEvents";
 import { useKeywordsStore } from "../../stores/keywords";
 import { extractPdfMeta } from "../../lib/pdfMeta";
-import { closeDb } from "../../lib/db";
+import { closeDb, getDb } from "../../lib/db";
+import { writesSettled } from "../../lib/writeQueue";
+import { useEscape, isModalOpen } from "../../hooks/useEscape";
+import type { ReadingPosition } from "../../lib/scrollMemory";
 import type { PdfContextInfo, PdfDocInfo } from "../pdf/PdfCanvas";
 import type { PdfContextMenuState } from "../pdf/ContextMenu";
 import { MemoEditor } from "../pdf/MemoEditor";
 import { Dashboard } from "../home/Dashboard";
 import { MissingPdf } from "../pdf/MissingPdf";
 import { useFileStatusStore } from "../../stores/fileStatus";
-import { syncFileLocations } from "../../lib/relocate";
+import { samePath, syncFileLocations } from "../../lib/relocate";
 
 const ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+
+/** Zoom of one tab: follow the window width, or a zoom the user picked. */
+interface TabView {
+  fit: boolean;
+  zoom: number;
+}
+const viewOnOpen = (): TabView => ({ fit: useUiStore.getState().autoFitOnOpen, zoom: 1 });
 
 export function PdfViewer() {
   const activePaperId = useUiStore((s) => s.activePaperId);
@@ -42,7 +52,6 @@ export function PdfViewer() {
     ? annotations.filter((a) => a.paper_id === activePaperId)
     : [];
 
-  const [scale, setScale] = useState(1);
   const [currentPage, setCurrentPage] = useState(1);
   // Bumped to force a full PdfCanvas remount after the PDF file itself was
   // rewritten in place (e.g. importing external annotations strips them).
@@ -50,7 +59,6 @@ export function PdfViewer() {
   const [extractModal, setExtractModal] = useState<{ title: string; paperId: string } | null>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
   const pdfCanvasRef = useRef<PdfCanvasHandle>(null);
-  const pageWidthRef = useRef<number | null>(null);
   const [totalPages, setTotalPages] = useState(0);
   const [goToPage, setGoToPage] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -60,14 +68,16 @@ export function PdfViewer() {
   const [smartPasteOpen, setSmartPasteOpen] = useState(false);
   const [smartPasteSeed, setSmartPasteSeed] = useState<string>("");
   const [importOpen, setImportOpen] = useState(false);
-  const [droppedFile, setDroppedFile] = useState<string | null>(null);
+  // PDFs dropped together are imported one after the other.
+  const [droppedFiles, setDroppedFiles] = useState<string[]>([]);
   const [contextMenu, setContextMenu] = useState<PdfContextMenuState | null>(null);
   const [editingMemo, setEditingMemo] = useState<{ id: string; x: number; y: number } | null>(null);
   const [editingTabTitle, setEditingTabTitle] = useState(false);
   const [tabTitleInput, setTabTitleInput] = useState("");
   const tabTitleInputRef = useRef<HTMLInputElement>(null);
   // "Back to reading position" after clicking an internal PDF reference link
-  const [backScrollTop, setBackScrollTop] = useState<number | null>(null);
+  const [backTo, setBackTo] = useState<ReadingPosition | null>(null);
+  const [searchFrom, setSearchFrom] = useState(1);
 
   const onDocLoaded = useCallback((info: PdfDocInfo) => {
     setTotalPages(info.numPages);
@@ -81,12 +91,14 @@ export function PdfViewer() {
     if (!goToRequest || goToRequest.paperId !== activePaperId || totalPages === 0) return;
     const page = Math.min(Math.max(1, goToRequest.page), totalPages);
     const query = goToRequest.query ?? "";
+    setBackTo(null);
     const t = setTimeout(() => {
       setGoToPage(page);
       setTimeout(() => setGoToPage(null), 120);
       // Hand the library-search query to the in-PDF search so the match
       // lights up on the page the user just jumped to.
       if (query) {
+        setSearchFrom(page);
         setSearchQuery(query);
         setSearchIndex(0);
         setShowSearch(true);
@@ -112,36 +124,99 @@ export function PdfViewer() {
     }
   }, [papers, openPaperIds, closePaperTab]);
 
-  // Tools → Auto Fit Width on Open (3.3): set when a paper becomes the active
-  // tab without a zoom of its own this session; consumed once its first page
-  // width arrives, so the paper opens at fit-width instead of 100 %.
-  const pendingAutoFitRef = useRef(false);
+  // ── Zoom ──
+  // The effective scale is derived, never copied around: fit-width follows the
+  // measured width at all times, so there is no "moment of fitting" to miss
+  // (the window opens small and is then maximized, moved to another monitor,
+  // or loses a panel).
+  const [views, setViews] = useState<Record<string, TabView>>({});
+  const [focusZoom, setFocusZoom] = useState<number | null>(null); // zoom picked inside Focus Mode
+  const [pageWidth, setPageWidth] = useState(0);
+  const [available, setAvailable] = useState(0);
 
+  // Rounded down: a page even 1 px too wide brings up a horizontal scrollbar.
+  const fitScale = pageWidth > 0 && available > 0
+    ? Math.max(0.25, Math.floor((available / pageWidth) * 1000) / 1000)
+    : 1;
+  const view = (activePaperId && views[activePaperId]) || viewOnOpen();
+  const fitted = focusMode ? focusZoom === null : view.fit;
+  const scale = focusMode ? focusZoom ?? fitScale : view.fit ? fitScale : view.zoom;
+  // Kept ahead of React's render so quick successive zoom steps add up.
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+
+  const measure = useCallback(() => {
+    const w = pdfCanvasRef.current?.availableWidth() ?? 0;
+    if (w > 0) setAvailable(w);
+  }, []);
   const handlePageWidth = useCallback((w: number) => {
-    pageWidthRef.current = w;
-    if (!pendingAutoFitRef.current) return;
-    pendingAutoFitRef.current = false;
-    if (!useUiStore.getState().autoFitOnOpen || useUiStore.getState().focusMode) return;
-    // The viewer column may still be laying out (first paint after launch);
-    // measure on the next frame.
-    requestAnimationFrame(() => {
-      if (!viewerRef.current || !pageWidthRef.current) return;
-      const w2 = viewerRef.current.clientWidth;
-      if (w2 <= 0) return;
-      setScale(Math.max(0.25, Math.round((w2 / pageWidthRef.current) * 100) / 100));
-    });
-  }, []);
+    setPageWidth(w);
+    measure();
+  }, [measure]);
 
-  const handleFitWidth = useCallback(() => {
-    if (!viewerRef.current || !pageWidthRef.current) return;
-    const containerWidth = viewerRef.current.clientWidth;
-    const newScale = Math.round((containerWidth / pageWidthRef.current) * 100) / 100;
-    setScale(Math.max(0.25, newScale));
+  useEffect(() => {
+    const el = viewerRef.current;
+    if (!el) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const ro = new ResizeObserver(() => {
+      // Every new width re-renders the visible pages — once per drag, not per frame.
+      clearTimeout(timer);
+      timer = setTimeout(measure, 80);
+    });
+    ro.observe(el);
+    return () => { clearTimeout(timer); ro.disconnect(); };
+  }, [measure]);
+
+  const setView = useCallback((patch: Partial<TabView>) => {
+    const { activePaperId: id, focusMode: focused } = useUiStore.getState();
+    if (!id || !pdfCanvasRef.current) return;
+    // Focus Mode is a temporary view: its zoom never becomes the tab's.
+    if (focused) setFocusZoom(patch.fit ? null : patch.zoom ?? null);
+    else setViews((v) => ({ ...v, [id]: { ...(v[id] ?? viewOnOpen()), ...patch } }));
   }, []);
+  const setZoom = useCallback((zoom: number) => {
+    scaleRef.current = zoom;
+    setView({ fit: false, zoom });
+  }, [setView]);
+  const handleFitWidth = useCallback(() => {
+    measure();
+    setView({ fit: true });
+  }, [measure, setView]);
+  const zoomStep = useCallback((dir: 1 | -1) => {
+    const now = scaleRef.current;
+    const next = dir > 0
+      ? ZOOM_STEPS.find((z) => z > now + 0.001)
+      : [...ZOOM_STEPS].reverse().find((z) => z < now - 0.001);
+    if (next && pdfCanvasRef.current) setZoom(next);
+  }, [setZoom]);
+
+  useEffect(() => { setFocusZoom(null); }, [focusMode]);
+
+  // A tab's zoom is decided when it is first shown and forgotten when it
+  // closes, so reopening the paper is an "open" again.
+  useEffect(() => {
+    setViews((v) => {
+      const next: Record<string, TabView> = {};
+      for (const id of openPaperIds) if (v[id]) next[id] = v[id];
+      if (activePaperId && !next[activePaperId]) next[activePaperId] = viewOnOpen();
+      return next;
+    });
+  }, [openPaperIds, activePaperId]);
+
+  // Ticking the option also fits the paper on screen — otherwise it looks
+  // as if nothing happened.
+  const autoFitOnOpen = useUiStore((s) => s.autoFitOnOpen);
+  const autoFitWas = useRef(autoFitOnOpen);
+  useEffect(() => {
+    if (autoFitOnOpen && !autoFitWas.current) handleFitWidth();
+    autoFitWas.current = autoFitOnOpen;
+  }, [autoFitOnOpen, handleFitWidth]);
 
   const onPageChange = useCallback((page: number) => {
     setCurrentPage(page);
   }, []);
+  const currentPageRef = useRef(currentPage);
+  currentPageRef.current = currentPage;
 
   const handleGoToPage = useCallback((page: number) => {
     setGoToPage(page);
@@ -149,12 +224,14 @@ export function PdfViewer() {
   }, []);
 
   const handleSearchChange = useCallback((query: string) => {
+    setSearchFrom(currentPageRef.current);
     setSearchQuery(query);
     setSearchIndex(0);
   }, []);
 
-  const onSearchResults = useCallback((count: number) => {
+  const onSearchResults = useCallback((count: number, start?: number) => {
     setSearchTotal(count);
+    setSearchIndex((i) => start ?? Math.min(i, Math.max(0, count - 1)));
   }, []);
 
   const handleSearchNext = useCallback(() => {
@@ -174,6 +251,7 @@ export function PdfViewer() {
       if (!contextMenu || !activePaperId || !activePaper) return;
       const color = field === "differentiation" ? "#ff6b35" : "#a78bfa";
 
+      setContextMenu(null);
       const annotation = await createAnnotation({
         paper_id: activePaperId,
         type: "highlight",
@@ -183,21 +261,17 @@ export function PdfViewer() {
         rects_json: JSON.stringify(contextMenu.rects || []),
       });
 
-      const singleLine = contextMenu.selectedText.replace(/\n/g, " ").replace(/\s+/g, " ").trim();
-      const currentValue = activePaper[field] || "";
-      const bullets = currentValue ? currentValue.split("\n") : [];
-      const bulletIndex = bullets.length;
-      const newValue = currentValue ? currentValue + "\n" + singleLine : singleLine;
-
-      await updatePaper(activePaperId, { [field]: newValue });
+      const singleLine = contextMenu.selectedText.replace(/\s+/g, " ").trim();
+      // The note as it is now — it may have been edited since the menu opened.
+      const current = usePapersStore.getState().papers.find((p) => p.id === activePaperId)?.[field] ?? "";
+      const bulletIndex = current ? current.split("\n").length : 0;
+      await updatePaper(activePaperId, { [field]: current ? `${current}\n${singleLine}` : singleLine });
       await createNoteLink({
         paper_id: activePaperId,
         annotation_id: annotation.id,
         note_field: field,
         bullet_index: bulletIndex,
       });
-
-      setContextMenu(null);
     },
     [contextMenu, activePaperId, activePaper, createAnnotation, updatePaper, createNoteLink]
   );
@@ -245,87 +319,26 @@ export function PdfViewer() {
     }
   }, [scrollToAnnotation, setScrollToAnnotation]);
 
-  // Focus Mode toggle (reads latest scale via ref to avoid stale closure)
-  const scaleRef = useRef(scale);
-  useEffect(() => { scaleRef.current = scale; }, [scale]);
-
-  // Per-tab zoom memory: save the outgoing tab's scale, restore the incoming
-  // one's (scroll position is remembered per file inside PdfCanvas).
-  const tabScaleMemory = useRef(new Map<string, number>());
-  const prevTabRef = useRef<string | null>(null);
+  // Everything below belongs to the document that was on screen.
   useEffect(() => {
-    const prev = prevTabRef.current;
-    if (prev && prev !== activePaperId) {
-      tabScaleMemory.current.set(prev, scaleRef.current);
-    }
-    prevTabRef.current = activePaperId;
-    if (activePaperId) {
-      const saved = tabScaleMemory.current.get(activePaperId);
-      if (saved !== undefined) setScale(saved);
-      // No zoom chosen for this tab yet → fit it once its page width is known
-      // (Auto Fit Width on Open), or start at 1:1 when that option is off —
-      // never inherit the previous tab's zoom, which made the opening size
-      // depend on whatever was viewed last.
-      pendingAutoFitRef.current = saved === undefined;
-      if (saved === undefined && !useUiStore.getState().autoFitOnOpen && !useUiStore.getState().focusMode) {
-        setScale(1);
-      }
-    }
-    // A rename in progress belongs to the previous tab — abandon it.
+    setTotalPages(0);
+    setCurrentPage(1);
     setEditingTabTitle(false);
-    // Search state belongs to the previous document — a stale match count
-    // over a fresh text layer would mislead.
     setSearchQuery("");
     setSearchIndex(0);
     setSearchTotal(0);
     setShowSearch(false);
+    setBackTo(null);
+    setContextMenu(null);
+    setEditingMemo(null);
   }, [activePaperId]);
+
   const toggleFocusMode = useCallback(() => {
     const ui = useUiStore.getState();
-    if (!ui.activePaperId) return; // dashboard
-    if (ui.focusMode) {
-      const snap = ui.exitFocusMode();
-      if (snap) setScale(snap.zoomLevel);
-    } else {
-      ui.enterFocusMode({
-        sidebarOpen: ui.sidebarVisible,
-        trackerOpen: ui.trackerVisible,
-        zoomLevel: scaleRef.current,
-      });
-      setTimeout(() => {
-        if (viewerRef.current && pageWidthRef.current) {
-          const w = viewerRef.current.clientWidth;
-          setScale(Math.max(0.25, Math.round((w / pageWidthRef.current) * 100) / 100));
-        }
-      }, 0);
-    }
+    if (ui.focusMode) ui.exitFocusMode();
+    else if (ui.activePaperId) ui.enterFocusMode(); // nothing to focus on the dashboard
   }, []);
-
-  // Focus Mode's contract is "page fits the viewport". Recompute the pdf.js
-  // render scale whenever the viewer resizes (window resize, monitor move,
-  // DPI change) so pages re-render at the exact fit-width value instead of
-  // the old canvas being CSS-stretched into blur. The observer also fires
-  // once on observe, which handles the layout settling after panels hide.
-  useEffect(() => {
-    if (!focusMode) return;
-    const el = viewerRef.current;
-    if (!el) return;
-    let raf = 0;
-    const ro = new ResizeObserver(() => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => {
-        if (viewerRef.current && pageWidthRef.current) {
-          const w = viewerRef.current.clientWidth;
-          setScale(Math.max(0.25, Math.round((w / pageWidthRef.current) * 100) / 100));
-        }
-      });
-    });
-    ro.observe(el);
-    return () => {
-      cancelAnimationFrame(raf);
-      ro.disconnect();
-    };
-  }, [focusMode]);
+  useEscape(focusMode, toggleFocusMode);
 
   // Print: one high-resolution page image per page (PDFium: PNG temp files
   // + CSS annotation overlays; pdf.js: data URLs with highlights burned in)
@@ -370,97 +383,26 @@ export function PdfViewer() {
     }
   }, []);
 
-  // Keyboard shortcuts
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key === "p") {
-        e.preventDefault();
-        handlePrint();
-      }
-      if (e.ctrlKey && e.key === "w") {
-        e.preventDefault();
-        const { activePaperId: id, closePaperTab: close } = useUiStore.getState();
-        if (id) close(id);
-      }
-      if (e.ctrlKey && e.key === "d") {
-        e.preventDefault();
-        useUiStore.getState().togglePdfDarkMode();
-      }
-      if (e.ctrlKey && e.key === "l") {
-        e.preventDefault();
-        toggleFocusMode();
-      }
-      if (e.key === "Escape" && useUiStore.getState().focusMode) {
-        e.preventDefault();
-        toggleFocusMode();
-      }
-      if (e.ctrlKey && e.key === "f") {
-        e.preventDefault();
-        // Unified overlay, scoped to the open document
-        useUiStore.getState().openSearchOverlay("document");
-      }
-      if (e.ctrlKey && e.key === "n") {
-        e.preventDefault();
-        setSmartPasteOpen(true);
-      }
-      if (e.ctrlKey && e.key === "o") {
-        e.preventDefault();
-        setImportOpen(true);
-      }
-      if (e.ctrlKey && e.key === "h") {
-        e.preventDefault();
-        useUiStore.getState().setActivePaper(null);
-      }
-      if (e.ctrlKey && e.key === "g") {
-        e.preventDefault();
-        emitMenuEvent("keyword-graph");
-      }
-      if (e.ctrlKey && e.key === "b") {
-        e.preventDefault();
-        useUiStore.getState().toggleSidebar();
-      }
-      if (e.ctrlKey && e.key === "j") {
-        e.preventDefault();
-        useUiStore.getState().toggleTracker();
-      }
-      if (e.ctrlKey && (e.key === "=" || e.key === "+")) {
-        e.preventDefault();
-        setScale((s) => ZOOM_STEPS.find((z) => z > s) ?? s);
-      }
-      if (e.ctrlKey && e.key === "-") {
-        e.preventDefault();
-        setScale((s) => [...ZOOM_STEPS].reverse().find((z) => z < s) ?? s);
-      }
-      if (e.ctrlKey && e.key === "0") {
-        e.preventDefault();
-        if (viewerRef.current && pageWidthRef.current) {
-          const w = viewerRef.current.clientWidth;
-          setScale(Math.max(0.25, Math.round((w / pageWidthRef.current) * 100) / 100));
-        } else {
-          setScale(1);
-        }
-      }
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, []);
-
   // Ctrl+Wheel zoom
   useEffect(() => {
+    // Notches arrive as ±100, a touchpad pinch as a stream of tiny deltas:
+    // one zoom step per 50 collected.
+    let collected = 0;
+    let last = 0;
     const handler = (e: WheelEvent) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
-      setScale((current) => {
-        if (e.deltaY < 0) {
-          return ZOOM_STEPS.find((s) => s > current) ?? current;
-        } else {
-          return [...ZOOM_STEPS].reverse().find((s) => s < current) ?? current;
-        }
-      });
+      if (isModalOpen() || !pdfCanvasRef.current?.contains(e.target as Node)) return;
+      if (e.timeStamp - last > 300 || Math.sign(e.deltaY) !== Math.sign(collected)) collected = 0;
+      last = e.timeStamp;
+      collected += e.deltaY;
+      if (Math.abs(collected) < 50) return;
+      zoomStep(collected < 0 ? 1 : -1);
+      collected = 0;
     };
     document.addEventListener("wheel", handler, { passive: false });
     return () => document.removeEventListener("wheel", handler);
-  }, []);
+  }, [zoomStep]);
 
   // Menu bar events
   useEffect(() => {
@@ -478,13 +420,12 @@ export function PdfViewer() {
         const paper = usePapersStore.getState().papers.find((p) => p.id === id);
         if (paper) await useKeywordsStore.getState().regenForPaper(paper);
       }),
-      onMenuEvent("zoom-in", () => setScale((s) => ZOOM_STEPS.find((z) => z > s) ?? s)),
-      onMenuEvent("zoom-out", () => setScale((s) => [...ZOOM_STEPS].reverse().find((z) => z < s) ?? s)),
-      onMenuEvent("fit-width", () => {
-        if (viewerRef.current && pageWidthRef.current) {
-          const w = viewerRef.current.clientWidth;
-          setScale(Math.max(0.25, Math.round((w / pageWidthRef.current) * 100) / 100));
-        }
+      onMenuEvent("zoom-in", () => zoomStep(1)),
+      onMenuEvent("zoom-out", () => zoomStep(-1)),
+      onMenuEvent("fit-width", handleFitWidth),
+      onMenuEvent("close-tab", () => {
+        const { activePaperId: id, closePaperTab: close } = useUiStore.getState();
+        if (id) close(id);
       }),
       onMenuEvent("dashboard", () => {
         useUiStore.getState().setActivePaper(null);
@@ -607,9 +548,8 @@ export function PdfViewer() {
 
       onMenuEvent("db-backup", async () => {
         const { save } = await import("@tauri-apps/plugin-dialog");
-        const { copyFile } = await import("@tauri-apps/plugin-fs");
-        const { appDataDir, join } = await import("@tauri-apps/api/path");
         const { message } = await import("@tauri-apps/plugin-dialog");
+        const { backupDatabaseTo } = await import("../../lib/backup");
 
         const destPath = await save({
           defaultPath: "hyji-backup.db",
@@ -618,9 +558,8 @@ export function PdfViewer() {
         if (!destPath) return;
 
         try {
-          const dataDir = await appDataDir();
-          const srcPath = await join(dataDir, "hyji.db");
-          await copyFile(srcPath, destPath);
+          await writesSettled();
+          await backupDatabaseTo(destPath);
           await message("Database backed up successfully.", { title: "Backup Complete", kind: "info" });
         } catch (e) {
           await message(`Backup failed: ${String(e)}`, { title: "Backup Error", kind: "error" });
@@ -635,15 +574,18 @@ export function PdfViewer() {
         );
         if (!confirmed) return;
         try {
-          const db = await (await import("../../lib/db")).getDb();
+          await writesSettled();
+          const db = await getDb();
           await db.execute("DELETE FROM note_links");
           await db.execute("DELETE FROM keywords");
           await db.execute("DELETE FROM annotations");
           await db.execute("DELETE FROM papers");
           await db.execute("DELETE FROM projects");
           await db.execute("DELETE FROM file_identity");
+          const { clearLibraryIndex } = await import("../../lib/ftsSearch");
+          await clearLibraryIndex(); // otherwise the deleted PDFs' text stays on disk
           // Open tabs reference deleted papers — clear them before reload
-          try { localStorage.removeItem("hyji:open-tabs"); } catch { /* ignore */ }
+          try { for (const key of ["hyji:open-tabs", "hyji:import-target", "hyji:collapsed-folders", "hyji:kw-extract-attempted"]) localStorage.removeItem(key); } catch { /* ignore */ }
           await message("All data cleared. HYJI will now restart.", { title: "Reset complete", kind: "info" });
           window.location.reload();
         } catch (e) {
@@ -654,8 +596,7 @@ export function PdfViewer() {
 
       onMenuEvent("db-restore", async () => {
         const { open, ask, message } = await import("@tauri-apps/plugin-dialog");
-        const { copyFile } = await import("@tauri-apps/plugin-fs");
-        const { appDataDir, join } = await import("@tauri-apps/api/path");
+        const { inspectBackup, restoreDatabase } = await import("../../lib/backup");
 
         const srcPath = await open({
           title: "Select backup file",
@@ -665,38 +606,45 @@ export function PdfViewer() {
         });
         if (!srcPath || Array.isArray(srcPath)) return;
 
+        let papersInBackup: number;
+        try {
+          papersInBackup = await inspectBackup(srcPath);
+        } catch (e) {
+          await message(`This file can't be restored: ${String(e)}`, { title: "Restore from Backup", kind: "error" });
+          return;
+        }
         const confirmed = await ask(
-          "This will replace all current data (papers, notes, highlights) with the backup.\n\nThe app will reload automatically.\n\n⚠ Note: PDF files are stored separately and are not included in the backup. If PDF files have moved since the backup was made, use Tools → Find Missing PDFs after the restore.\n\nContinue?",
+          `This backup holds ${papersInBackup} paper(s). It will replace all current data (papers, notes, highlights); a copy of the current data is kept as hyji-before-restore.db in HYJI's data folder.\n\nThe app will reload automatically.\n\n⚠ Note: PDF files are stored separately and are not included in the backup. If PDF files have moved since the backup was made, use Tools → Find Missing PDFs after the restore.\n\nContinue?`,
           { title: "Restore from Backup", kind: "warning" }
         );
         if (!confirmed) return;
 
         try {
-          const dataDir = await appDataDir();
-          const destPath = await join(dataDir, "hyji.db");
+          await writesSettled();
           await closeDb();
-          await copyFile(srcPath, destPath);
-          window.location.reload();
+          await restoreDatabase(srcPath);
         } catch (e) {
-          await message(`Restore failed: ${String(e)}`, { title: "Restore Error", kind: "error" });
+          await message(`Restore failed, your current data is unchanged: ${String(e)}`, { title: "Restore Error", kind: "error" });
         }
+        window.location.reload(); // also reopens the database after a failure
       }),
     ];
     return () => unsubs.forEach((fn) => fn());
-  }, []);
+  }, [handlePrint, toggleFocusMode, zoomStep, handleFitWidth]);
 
   // Tauri native file drop
   useEffect(() => {
     let unlisten: (() => void) | null = null;
+    let disposed = false;
     try {
       const win = getCurrentWindow();
       win.onDragDropEvent(async (event) => {
         if (event.payload.type !== "drop") return;
         const paths = event.payload.paths;
 
-        const pdfPath = paths.find((p) => p.toLowerCase().endsWith(".pdf"));
-        if (pdfPath) {
-          setDroppedFile(pdfPath);
+        const pdfs = paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
+        if (pdfs.length > 0) {
+          setDroppedFiles((queue) => [...queue, ...pdfs.filter((p) => !queue.includes(p))]);
           setImportOpen(true);
           return;
         }
@@ -712,12 +660,12 @@ export function PdfViewer() {
             console.error("Read RIS failed:", e);
           }
         }
-      }).then((fn) => { unlisten = fn; })
+      }).then((fn) => { if (disposed) fn(); else unlisten = fn; })
         .catch(console.error);
     } catch (e) {
       console.error("Drag drop setup failed:", e);
     }
-    return () => { unlisten?.(); };
+    return () => { disposed = true; unlisten?.(); };
   }, []);
 
   const hasPdf = !!activePaper?.pdf_path;
@@ -737,7 +685,7 @@ export function PdfViewer() {
     <div ref={viewerRef} className="h-full flex flex-col bg-bg-primary">
       {/* Tab strip — browser-like: one tab per open paper, + to import */}
       {openPapers.length > 0 && !focusMode && (
-        <div className="flex items-end border-b border-border bg-bg-secondary shrink-0 pl-1 pr-1 pt-1 gap-0.5 overflow-x-auto hyji-tab-scroll">
+        <div className="flex items-end border-b border-border bg-bg-secondary shrink-0 pl-1 pr-1 pt-1 gap-0.5 overflow-x-auto overflow-y-hidden hyji-tab-scroll">
           {openPapers.map((p) => {
             const isActive = p.id === activePaperId;
             return (
@@ -770,7 +718,7 @@ export function PdfViewer() {
                     }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") e.currentTarget.blur();
-                      if (e.key === "Escape") setEditingTabTitle(false);
+                      if (e.key === "Escape") { e.preventDefault(); setEditingTabTitle(false); }
                     }}
                     className="flex-1 min-w-0 bg-transparent text-body text-text-primary outline-none border-b border-accent selectable"
                     autoFocus
@@ -822,7 +770,9 @@ export function PdfViewer() {
           currentPage={currentPage}
           totalPages={totalPages}
           scale={scale}
-          onScaleChange={setScale}
+          fitted={fitted}
+          onZoomStep={zoomStep}
+          onZoom={setZoom}
           onFitWidth={handleFitWidth}
           onGoToPage={handleGoToPage}
           searchQuery={searchQuery}
@@ -842,7 +792,12 @@ export function PdfViewer() {
           onToggleDark={() => useUiStore.getState().togglePdfDarkMode()}
           onPrint={handlePrint}
           onSave={async () => {
-            if (!activePaper?.pdf_path || paperAnnotations.length === 0) return;
+            if (!activePaper?.pdf_path) return;
+            const { message, ask } = await import("@tauri-apps/plugin-dialog");
+            if (paperAnnotations.length === 0) {
+              await message("There are no highlights or memos to save yet.", { title: "Save Annotations", kind: "info" });
+              return;
+            }
             try {
               const { readFile, writeFile } = await import("@tauri-apps/plugin-fs");
               const { save } = await import("@tauri-apps/plugin-dialog");
@@ -856,11 +811,17 @@ export function PdfViewer() {
                 defaultPath: activePaper.pdf_path.replace(/\.pdf$/i, "_annotated.pdf"),
                 filters: [{ name: "PDF", extensions: ["pdf"] }],
               });
-              if (savePath) {
-                await writeFile(savePath, outBytes);
-              }
+              if (!savePath) return;
+              const ownFile = samePath(savePath, activePaper.pdf_path);
+              if (ownFile && !(await ask(
+                "This is the PDF you are reading. With the annotations inside the file, HYJI will show each of them twice: the file's copy and its own.\n\nWrite into this file anyway?",
+                { title: "Save Annotations", kind: "warning" }
+              ))) return;
+              const { pdfiumClosePath } = await import("../../lib/pdfium");
+              if (ownFile) await pdfiumClosePath(savePath);
+              await writeFile(savePath, outBytes);
+              if (ownFile) setPdfReloadNonce((n) => n + 1);
             } catch (e) {
-              const { message } = await import("@tauri-apps/plugin-dialog");
               await message(String(e), { title: "Save failed", kind: "error" });
             }
           }}
@@ -879,6 +840,7 @@ export function PdfViewer() {
           searchQuery={searchQuery}
           searchIndex={searchIndex}
           onSearchResults={onSearchResults}
+          searchFrom={searchFrom}
           goToPage={goToPage}
           scrollToAnnotation={scrollToAnnotation}
           onContextMenu={handleContextMenu}
@@ -886,7 +848,7 @@ export function PdfViewer() {
           annotations={paperAnnotations}
           onMemoOpen={(id, sx, sy) => setEditingMemo({ id, x: sx, y: sy })}
           onAnnotationDelete={(id) => { if (activePaperId) deleteAnnotation(id, activePaperId); }}
-          onInternalNavigate={(fromY) => setBackScrollTop(fromY)}
+          onInternalNavigate={setBackTo}
         />
       )}
       {activePaper && !hasPdf && (
@@ -909,8 +871,13 @@ export function PdfViewer() {
       <SmartPaste open={smartPasteOpen} onClose={() => { setSmartPasteOpen(false); setSmartPasteSeed(""); }} initialText={smartPasteSeed} />
       <ImportDialog
         open={importOpen}
-        onClose={() => { setImportOpen(false); setDroppedFile(null); }}
-        droppedFilePath={droppedFile}
+        onClose={() => {
+          const rest = droppedFiles.slice(1);
+          setDroppedFiles(rest);
+          setImportOpen(rest.length > 0);
+        }}
+        droppedFilePath={droppedFiles[0] ?? null}
+        remaining={Math.max(0, droppedFiles.length - 1)}
       />
       {extractModal && (
         <ExtractMetaModal
@@ -937,7 +904,7 @@ export function PdfViewer() {
       )}
 
       {/* Floating "Back to reading position" button — appears after clicking an internal link */}
-      {backScrollTop !== null && (
+      {backTo && (
         <div
           className="fixed z-[300] flex items-center gap-2 px-3 py-2 rounded-full shadow-xl cursor-pointer select-none"
           style={{
@@ -950,8 +917,8 @@ export function PdfViewer() {
             animation: "fadeInUp 0.2s ease-out",
           }}
           onClick={() => {
-            pdfCanvasRef.current?.scrollToY(backScrollTop);
-            setBackScrollTop(null);
+            pdfCanvasRef.current?.scrollToPosition(backTo);
+            setBackTo(null);
           }}
           title="Return to where you were reading"
         >
@@ -960,7 +927,7 @@ export function PdfViewer() {
           </svg>
           <span className="text-small font-medium text-accent whitespace-nowrap">Back to reading</span>
           <button
-            onClick={(e) => { e.stopPropagation(); setBackScrollTop(null); }}
+            onClick={(e) => { e.stopPropagation(); setBackTo(null); }}
             className="ml-1 text-text-tertiary hover:text-text-primary transition-colors leading-none text-body"
             title="Dismiss"
           >
@@ -974,14 +941,13 @@ export function PdfViewer() {
         if (!memoAnn) return null;
         return (
           <MemoEditor
+            key={memoAnn.id}
             annotation={memoAnn}
             initialX={Math.min(editingMemo.x, window.innerWidth - 260)}
             initialY={Math.min(editingMemo.y, window.innerHeight - 200)}
-            onSave={(text) => {
-              if (activePaperId) updateAnnotation(memoAnn.id, activePaperId, { memo_text: text });
-            }}
+            onSave={(text) => { updateAnnotation(memoAnn.id, memoAnn.paper_id, { memo_text: text }).catch(console.error); }}
             onDelete={() => {
-              if (activePaperId) deleteAnnotation(memoAnn.id, activePaperId);
+              deleteAnnotation(memoAnn.id, memoAnn.paper_id).catch(console.error);
               setEditingMemo(null);
             }}
             onClose={() => setEditingMemo(null)}
@@ -1005,8 +971,8 @@ function ExtractMetaModal({
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (title.trim()) onApply(title.trim()); }
-    if (e.key === "Escape") onClose();
   };
+  useEscape(true, onClose, true);
 
   return (
     <div

@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react";
+import { useEscape } from "../../hooks/useEscape";
 import type { Annotation } from "../../types";
 
 interface MemoEditorProps {
@@ -24,22 +25,22 @@ export function MemoEditor({ annotation, initialX, initialY, onSave, onDelete, o
     textareaRef.current?.focus();
   }, []);
 
-  // ESC anywhere closes the memo (global listener — one memo open at a time)
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        handleSave();
-      }
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text]);
-
-  const handleSave = useCallback(() => {
-    onSave(text);
-    onClose();
-  }, [text, onSave, onClose]);
+  // The text is saved however the editor goes away — Save, Esc, ✕, but also a
+  // tab switch or Ctrl+W, which unmount it.
+  const latest = useRef({ text, saved: annotation.memo_text || "", onSave });
+  latest.current.text = text;
+  latest.current.onSave = onSave;
+  useEffect(() => () => {
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const { text: t, saved, onSave: save } = latest.current;
+    if (t !== saved) save(t);
+  }, []);
+  const handleDelete = () => {
+    latest.current.saved = latest.current.text; // nothing left to save
+    onDelete();
+  };
+  const handleSave = onClose;
+  useEscape(true, onClose);
 
   // Drag
   const onDragStart = useCallback((e: React.MouseEvent) => {
@@ -102,7 +103,7 @@ export function MemoEditor({ annotation, initialX, initialY, onSave, onDelete, o
         <div className="flex items-center justify-between">
           <button
             className="text-small text-[var(--status-revisit)] hover:opacity-100 opacity-60 transition-opacity"
-            onClick={onDelete}
+            onClick={handleDelete}
           >
             Delete
           </button>

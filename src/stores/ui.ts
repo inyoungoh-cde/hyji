@@ -81,7 +81,6 @@ function persistOpenTabs(ids: string[]): void {
 export interface PreFocusState {
   sidebarOpen: boolean;
   trackerOpen: boolean;
-  zoomLevel: number;
 }
 
 interface UiState {
@@ -118,8 +117,9 @@ interface UiState {
    *  (falls back to "pdfjs" when the DLL is unavailable); "pdfjs" = the
    *  classic pre-3.0 viewer. */
   pdfRenderEngine: PdfRenderEngine;
-  /** Tools → Auto Fit Width on Open (3.3, default on): a paper opened in a
-   *  tab that has no zoom of its own yet starts at fit-width instead of 100 %. */
+  /** Tools → Auto Fit Width on Open (3.3, default on): a paper opens fitted to
+   *  the window and stays fitted — through maximizing, monitor moves and panel
+   *  changes — until the user picks a zoom for it (3.7). */
   autoFitOnOpen: boolean;
   /** View → Citation Preview on Hover (3.4): which fields the card over an
    *  in-text citation link shows. All off = no card. */
@@ -155,8 +155,12 @@ interface UiState {
   setPdfRenderEngine: (e: PdfRenderEngine) => void;
   toggleAutoFitOnOpen: () => void;
   toggleCiteField: (field: keyof CiteFields) => void;
-  enterFocusMode: (snapshot: PreFocusState) => void;
-  exitFocusMode: () => PreFocusState | null;
+  /** Hides both panels until exitFocusMode puts them back. */
+  enterFocusMode: () => void;
+  exitFocusMode: () => void;
+  /** Tracker's Metadata section is expanded. */
+  metaOpen: boolean;
+  setMetaOpen: (open: boolean) => void;
 }
 
 export const SIDEBAR_DEFAULT = 200;
@@ -348,25 +352,17 @@ export const useUiStore = create<UiState>((set, get) => ({
       persistPanel("hyji:pdf-dark", !s.pdfDarkMode);
       return { pdfDarkMode: !s.pdfDarkMode };
     }),
-  enterFocusMode: (snapshot) =>
-    set({
+  enterFocusMode: () =>
+    set((s) => ({
       focusMode: true,
-      preFocusState: snapshot,
+      preFocusState: { sidebarOpen: s.sidebarVisible, trackerOpen: s.trackerVisible },
       sidebarVisible: false,
       trackerVisible: false,
-    }),
-  exitFocusMode: () => {
-    const snap = get().preFocusState;
-    const sidebarVisible = snap ? snap.sidebarOpen : get().sidebarVisible;
-    const trackerVisible = snap ? snap.trackerOpen : get().trackerVisible;
-    persistPanel("hyji:sidebar-visible", sidebarVisible);
-    persistPanel("hyji:tracker-visible", trackerVisible);
-    set({
-      focusMode: false,
-      preFocusState: null,
-      sidebarVisible,
-      trackerVisible,
-    });
-    return snap;
+    })),
+  exitFocusMode: () => set(focusExitPatch),
+  metaOpen: loadBool("hyji:meta-open", false),
+  setMetaOpen: (open) => {
+    persistPanel("hyji:meta-open", open);
+    set({ metaOpen: open });
   },
 }));

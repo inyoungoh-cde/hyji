@@ -7,6 +7,32 @@ All notable changes to HYJI will be documented in this file.
 > 1.0.0→1.0 … 1.0.7→1.7). The original git tags are kept and noted next to each entry;
 > installer files and download links are unchanged.
 
+## [3.7] - 2026-12-30
+
+### Changed
+
+- **Auto Fit Width now stays fitted.** It used to fit once, at the moment a paper opened, while the window was still at its small starting size. Maximizing the window, starting HYJI on another monitor, or showing and hiding a panel afterwards left the page at the old width. The page now follows the window until you zoom yourself; *Fit* (Ctrl+0) makes it follow again, and the *Fit* button is blue while it does. Ticking **Tools → Auto Fit Width on Open** also fits the paper on screen, and a tab that was closed starts fresh when reopened.
+- **Enter splits a note where the caret is.** With the caret inside a bullet, Enter moves the text after it into a new bullet and Shift+Enter into a new sub-bullet. Backspace at the start of a bullet joins it with the one above. A 🔗 link stays with its sentence.
+- **Zooming keeps your place** in the document, also after switching tabs and changing monitors. Focus Mode no longer changes a tab's own zoom.
+- **Esc closes one thing at a time**, the one opened last. Closing a memo no longer leaves Focus Mode as well.
+- **Search in a PDF covers the whole document**, not only the pages shown so far, and starts from the page you are on (PDFium engine). Results opened from the library search land on the chosen page with both engines.
+
+### Fixed
+
+- **Backups could miss your latest changes.** Automatic, manual and exit backups copied only the main database file, while recent changes can sit in a second one. Backups now contain everything. **Please make a new backup after updating.**
+- **Restore from Backup** checks the file first, and keeps your current data as *hyji-before-restore.db* in HYJI's data folder.
+- **Notes**: fast typing could store an older version of the text; links could point to the wrong bullet after editing; Undo works across all edits, and Edit → Undo / Redo now work.
+- **Memos** being edited were lost when switching or closing the tab. They are now saved.
+- **Shortcuts** did nothing while their panel was hidden (Ctrl+G, Ctrl+M, Ctrl+Shift+S), with Caps Lock on, or at all (Ctrl+Shift+N). They no longer act behind an open dialog, and F5 / Ctrl+R no longer reload the app.
+- **Ctrl+wheel** over the sidebar or notes no longer zooms the PDF.
+- **Sidebar** filters, sorting, open folders and selection survive hiding the sidebar; sorting and open folders are also kept between launches. Clicking a keyword in the graph now really filters the list, and *All* in Selection Mode selects the papers that match the filters.
+- **Clicking 🔗** scrolls to the sentence itself, not to the middle of its page.
+- **Importing**: PDFs dropped together are imported one after another (only the first was used); title and project can be set while a paper is open; a PDF that belongs to another paper can't be attached twice; a failed copy is reported.
+- **Smart Paste → Apply to** no longer blanks fields the pasted text doesn't contain.
+- **Save annotations to PDF** asks before writing into the PDF you are reading, no longer adds the same marks again on a second save, and says so when there is nothing to save.
+- **Search index**: papers added while indexing was running were skipped until later; Rebuild could end without rebuilding; Reset to Blank left the text of deleted PDFs in the database.
+- **Export** reports an error when the file can't be written.
+
 ## [3.6] - 2026-12-24
 
 ### Added

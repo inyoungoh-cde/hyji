@@ -1,20 +1,30 @@
 import Database from "@tauri-apps/plugin-sql";
 
-let db: Database | null = null;
+let opening: Promise<Database> | null = null;
 
-export async function getDb(): Promise<Database> {
-  if (!db) {
-    db = await Database.load("sqlite:hyji.db");
-    await runMigrations(db);
-  }
-  return db;
+/** One shared open: callers racing at launch must all wait for the
+ *  migrations, not get a connection whose tables don't exist yet. */
+export function getDb(): Promise<Database> {
+  opening ??= Database.load("sqlite:hyji.db")
+    .then(async (db) => {
+      await runMigrations(db);
+      return db;
+    })
+    .catch((e) => {
+      opening = null; // let the next caller retry
+      throw e;
+    });
+  return opening;
 }
 
 export async function closeDb(): Promise<void> {
-  if (db) {
-    await db.close();
-    db = null;
-  }
+  if (!opening) return;
+  const db = await opening;
+  // Background work (indexing, location checks) must not reopen the file
+  // while it is being replaced; the page reload that follows starts afresh.
+  opening = Promise.reject(new Error("The database is closed."));
+  opening.catch(() => undefined);
+  await db.close();
 }
 
 async function runMigrations(db: Database): Promise<void> {

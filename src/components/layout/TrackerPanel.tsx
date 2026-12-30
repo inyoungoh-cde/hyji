@@ -1,11 +1,10 @@
-import { useEffect, useCallback, useState, useRef } from "react";
+import { useCallback, useState, useRef } from "react";
 import { useUiStore } from "../../stores/ui";
 import { usePapersStore } from "../../stores/papers";
 import { useAnnotationsStore } from "../../stores/annotations";
 import { useKeywordsStore } from "../../stores/keywords";
 import { BulletEditor } from "../tracker/BulletEditor";
 import { generateBibTeX } from "../../lib/bibtex";
-import { onMenuEvent } from "../../lib/menuEvents";
 import { FetchMetadataButton } from "../tracker/FetchMetadataButton";
 import type { Paper, NoteLink, RefType, Level } from "../../types";
 import { REF_TYPE_LABELS, LEVELS } from "../../types";
@@ -27,59 +26,17 @@ export function TrackerPanel() {
   const papers = usePapersStore((s) => s.papers);
   const updatePaper = usePapersStore((s) => s.updatePaper);
   const activePaper = papers.find((p) => p.id === activePaperId);
-  const { annotations, noteLinks, fetchAnnotations, deleteNoteLink } = useAnnotationsStore();
-
-  const [metaOpen, setMetaOpen] = useState(false);
+  const { annotations, noteLinks, syncNoteLinks } = useAnnotationsStore();
+  const metaOpen = useUiStore((s) => s.metaOpen);
+  const setMetaOpen = useUiStore((s) => s.setMetaOpen);
   const [bibtexCopied, setBibtexCopied] = useState(false);
 
-  useEffect(() => {
-    if (activePaperId) fetchAnnotations(activePaperId);
-  }, [activePaperId, fetchAnnotations]);
-
-  // Ctrl+M toggles metadata panel
-  useEffect(() => {
-    return onMenuEvent("expand-metadata", () => setMetaOpen((o) => !o));
-  }, []);
-
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key === "m") {
-        e.preventDefault();
-        setMetaOpen((o) => !o);
-      }
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, []);
-
   const handleLinkClick = useCallback(
-    (annotationId: string, noteField?: string) => {
-      const ann = annotations.find((a) => a.id === annotationId);
-      if (ann) setScrollToAnnotation({ page: Number(ann.page), selectedText: ann.selected_text, noteField, rects_json: ann.rects_json });
+    (link: NoteLink) => {
+      const ann = annotations.find((a) => a.id === link.annotation_id);
+      if (ann) setScrollToAnnotation({ page: Number(ann.page), selectedText: ann.selected_text, noteField: link.note_field, rects_json: ann.rects_json });
     },
     [annotations, setScrollToAnnotation]
-  );
-
-  const handleDeleteDiffLink = useCallback(
-    async (link: NoteLink) => {
-      if (!activePaperId || !activePaper) return;
-      await deleteNoteLink(link);
-      const bullets = (activePaper.differentiation || "").split("\n");
-      bullets.splice(Number(link.bullet_index), 1);
-      await updatePaper(activePaperId, { differentiation: bullets.join("\n") });
-    },
-    [activePaperId, activePaper, deleteNoteLink, updatePaper]
-  );
-
-  const handleDeleteQuestLink = useCallback(
-    async (link: NoteLink) => {
-      if (!activePaperId || !activePaper) return;
-      await deleteNoteLink(link);
-      const bullets = (activePaper.questions || "").split("\n");
-      bullets.splice(Number(link.bullet_index), 1);
-      await updatePaper(activePaperId, { questions: bullets.join("\n") });
-    },
-    [activePaperId, activePaper, deleteNoteLink, updatePaper]
   );
 
   const handleCopyBibtex = () => {
@@ -97,8 +54,22 @@ export function TrackerPanel() {
     );
   }
 
+  // Keyed by paper: an editor that kept focus while the tab changed under it
+  // would otherwise write its text into the next paper.
+  const noteEditor = (field: NoteLink["note_field"], placeholder: string) => (
+    <BulletEditor
+      key={`${activePaper.id}:${field}`}
+      value={activePaper[field] ?? ""}
+      placeholder={placeholder}
+      noteLinks={noteLinks.filter((nl) => nl.note_field === field && nl.paper_id === activePaper.id)}
+      onChange={(v) => handleChange(field, v)}
+      onLinksChange={(links) => { syncNoteLinks(activePaper.id, field, links).catch(console.error); }}
+      onLinkClick={handleLinkClick}
+    />
+  );
+
   const handleChange = (field: keyof Paper, value: string | number | null) => {
-    updatePaper(activePaper.id, { [field]: value });
+    updatePaper(activePaper.id, { [field]: value }).catch(console.error);
   };
 
   return (
@@ -112,13 +83,7 @@ export function TrackerPanel() {
           <h3 className="text-section font-bold uppercase tracking-wider mb-3 text-text-primary">
             Summary
           </h3>
-          <BulletEditor
-            value={activePaper.summary}
-            onChange={(v) => handleChange("summary", v)}
-            placeholder="Brief overview of the paper's objective, approach, and key findings."
-            noteLinks={[]}
-            onLinkClick={() => {}}
-          />
+          {noteEditor("summary", "Brief overview of the paper's objective, approach, and key findings.")}
         </div>
 
         {/* DIFFERENTIATION */}
@@ -126,15 +91,7 @@ export function TrackerPanel() {
           <h3 className="text-section font-bold uppercase tracking-wider mb-3 text-[#ff6b35]">
             ✦ Differentiation
           </h3>
-          <BulletEditor
-            value={activePaper.differentiation}
-            onChange={(v) => handleChange("differentiation", v)}
-            placeholder="What distinguishes this work from prior approaches? Note the core novelty."
-            noteLinks={noteLinks.filter((nl) => nl.note_field === "differentiation")}
-            noteField="differentiation"
-            onLinkClick={handleLinkClick}
-            onDeleteLink={handleDeleteDiffLink}
-          />
+          {noteEditor("differentiation", "What distinguishes this work from prior approaches? Note the core novelty.")}
         </div>
 
         {/* QUESTIONS */}
@@ -142,22 +99,14 @@ export function TrackerPanel() {
           <h3 className="text-section font-bold uppercase tracking-wider mb-3 text-[#a78bfa]">
             ? Questions
           </h3>
-          <BulletEditor
-            value={activePaper.questions}
-            onChange={(v) => handleChange("questions", v)}
-            placeholder="Open questions, potential follow-ups, or connections to your own research."
-            noteLinks={noteLinks.filter((nl) => nl.note_field === "questions")}
-            noteField="questions"
-            onLinkClick={handleLinkClick}
-            onDeleteLink={handleDeleteQuestLink}
-          />
+          {noteEditor("questions", "Open questions, potential follow-ups, or connections to your own research.")}
         </div>
       </div>
 
       {/* ── METADATA SECTION — bottom, collapsible ── */}
       <div className="shrink-0 border-t border-border">
         <button
-          onClick={() => setMetaOpen((o) => !o)}
+          onClick={() => setMetaOpen(!metaOpen)}
           className="w-full flex items-center justify-between px-4 py-2 text-caption font-bold uppercase tracking-wider text-text-tertiary hover:text-text-secondary transition-colors"
           title="Toggle metadata (Ctrl+M)"
         >
@@ -190,7 +139,7 @@ export function TrackerPanel() {
               </select>
             </div>
             {/* Online lookup — Crossref / arXiv by DOI or arXiv ID */}
-            <FetchMetadataButton paper={activePaper} />
+            <FetchMetadataButton key={`fetch:${activePaper.id}`} paper={activePaper} />
             {/* Title */}
             <input
               value={activePaper.title}
@@ -210,7 +159,7 @@ export function TrackerPanel() {
               <FieldInput
                 label="Year"
                 value={activePaper.year?.toString() ?? ""}
-                onChange={(v) => handleChange("year", v ? parseInt(v, 10) : null)}
+                onChange={(v) => handleChange("year", /\d/.test(v) ? parseInt(v.replace(/\D/g, ""), 10) : null)}
               />
               <FieldInput
                 label="Journal / Conf."
@@ -318,7 +267,7 @@ export function TrackerPanel() {
               />
             </div>
             {/* Keywords */}
-            <KeywordsSection paperId={activePaper.id} />
+            <KeywordsSection key={activePaper.id} paperId={activePaper.id} />
           </div>
         )}
       </div>
@@ -432,7 +381,7 @@ function KeywordsSection({ paperId }: { paperId: string }) {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") { e.preventDefault(); handleAdd(); }
     if (e.key === ",") { e.preventDefault(); handleAdd(); }
-    if (e.key === "Escape") { setInputVisible(false); setInputValue(""); }
+    if (e.key === "Escape") { e.preventDefault(); setInputVisible(false); setInputValue(""); }
   };
 
   const handleShowInput = () => {

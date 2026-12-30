@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useEscape } from "../../hooks/useEscape";
 import { open } from "@tauri-apps/plugin-shell";
 import { getVersion } from "@tauri-apps/api/app";
 import iconUrl from "../../../src-tauri/icons/128x128.png";
@@ -17,13 +18,7 @@ export function AboutModal({ onClose }: Props) {
     getVersion().then(setVersion).catch(() => setVersion("?"));
   }, []);
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [onClose]);
+  useEscape(true, onClose, true);
 
   return (
     <div
